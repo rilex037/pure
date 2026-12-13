@@ -1,17 +1,18 @@
-/* player.h - PurePlayer: native FFmpeg + SDL3 video player (Windows, Linux)
- * Plain C. No frameworks, no libmpv.
+/* player.h - PurePlayer v2.0.0: native FFmpeg + GLFW + OpenGL + miniaudio (Windows, Linux)
+ * Plain C. Zero SDL dependency.
  *
- * Engine (ff.c):      demux/video/audio threads, packet queues, frame slots,
- *                     audio-master clock (SDL audio stream), seeking, PNG export,
- *                     clipboard copy, frame step back/forward.
- * UI core (ui_core.c): window, input, hotkeys, menu, timer, playlist.
- * UI draw (ui_draw.c): software rasterizer, dark chrome, vector icons, text.
- * Platform (plat.c):   single instance, icons, font lookup, clipboard image.
+ * Engine (ff.c):        demux/video/audio threads, packet queues, frame slots,
+ *                       miniaudio ring-buffer audio-master clock, seeking, PNG export,
+ *                       clipboard copy, frame step back/forward.
+ * Renderer (gl_render.c): GPU YUV420P -> RGB shader + dirty BGRA UI texture overlay.
+ * UI core (ui_core.c):  GLFW window, input, hotkeys, menu, timer, playlist.
+ * UI draw (ui_draw.c):  software chrome rasterizer, dark theme, vector icons, text.
+ * Platform (plat.c):    single instance IPC, icons, font lookup, file dialog, clipboard.
  */
 #ifndef PLAYER_H
 #define PLAYER_H
 
-#include <SDL3/SDL.h>
+#include <GLFW/glfw3.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -21,12 +22,14 @@
 #include <libswresample/swresample.h>
 #include <libavutil/imgutils.h>
 
+#include "compat_sys.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define APP_TITLE    "Pure Player"
-#define APP_VERSION  "1.0.2"
+#define APP_VERSION  "2.0.0"
 #define PATHLEN      2048           /* bytes, UTF-8 */
 
 /* layout constants, 96-dpi pixels (scaled at runtime) */
@@ -35,9 +38,6 @@ enum { L_BAR_H = 44, L_CAP_H = 34, L_EDGE = 6, L_ICON = 14, L_MIN_W = 420 };
 /* resource ids (assets/app.rc, Windows) */
 #define IDI_VIDEO  1
 #define IDI_MUSIC  2
-
-/* SDL_EVENT_USER codes */
-#define UEV_OPEN   1                /* data1 = malloc'ed "a\0b\0\0" list of paths */
 
 /* colours: 0xAARRGGBB */
 #define PX(r, g, b)  ((uint32_t)(0xFF000000u | ((uint32_t)(r) << 16) | \
@@ -53,7 +53,7 @@ enum {
     HT_NONE = 0,
     HT_CAP_FULL, HT_CAP_MENU, HT_CAP_MIN, HT_CAP_MAX, HT_CAP_CLOSE,
     HT_BAR_PREV, HT_BAR_PLAY, HT_BAR_STOP, HT_BAR_NEXT,
-    HT_SEEK, HT_TIME, HT_LOOP, HT_VOL, HT_VOL_TRACK, HT_VIDEO
+    HT_SEEK, HT_TIME, HT_CC, HT_LOOP, HT_VOL, HT_VOL_TRACK, HT_VIDEO
 };
 
 typedef struct { int left, top, right, bottom; } Rc;
@@ -73,9 +73,8 @@ typedef struct {
 
 /* ---------------- decoded frame slots ---------------- */
 typedef struct {
-    AVFrame *bgra;      /* pre-allocated AV_PIX_FMT_BGRA frame */
-    AVFrame *yuv;       /* the decoded frame (reference), moved to the history
-                         * when the slot is displayed */
+    AVFrame *yuv;       /* decoded YUV420P frame (for display & history) */
+    AVFrame *bgra;      /* optional BGRA frame (for audio cover art or PNG export) */
     double   pts;       /* seconds */
     int      serial;
     int      state;     /* 0 = free, 1 = owned (fifo / shown),
@@ -83,10 +82,14 @@ typedef struct {
                          * 3 = the reserved "view" slot (history display) */
 } Slot;
 
-#define SLOT_MAX 16
+#define SLOT_MAX 8
 
 /* frame history for stepping back: decoded YUV frames, newest at yh_head */
 #define YH_MAX 48
+#define SUB_MAX 16
+#define SUB_Q   32
+typedef struct { int stream_idx; char lang[16]; char title[64]; } SubTrack;
+typedef struct { char text[512]; double start, end; } SubEnt;
 typedef struct { AVFrame *f; double pts; } YEnt;
 
 /* popup menu (drawn by ui_draw.c, driven by ui_core.c) */
@@ -105,13 +108,13 @@ typedef struct Player {
     int      vs, as;            /* stream indexes, -1 = none */
     AVCodecContext *vctx, *actx;
     AVStream *vst, *ast;
-    struct SwsContext *sws;
+    struct SwsContext *sws_yuv; /* fallback converter if source != YUV420P */
     struct SwrContext *swr;
     int      vw, vh;            /* video size, 0 = audio only */
     AVFrame *cover;             /* BGRA cover art of an audio file, or NULL */
 
     /* threads */
-    SDL_Thread *th[3];          /* demux, video, audio */
+    SysThread *th[3];           /* demux, video, audio */
     volatile int quit;
 
     /* sync / serial */
@@ -124,62 +127,66 @@ typedef struct Player {
     double   dur;
     double   last_vpts;         /* video-thread only */
 
-    /* audio master clock: SDL audio stream, position = written - queued */
+    /* audio master clock (miniaudio pull ring buffer) */
     int      has_audio;
-    SDL_AudioStream *astream;
+    void    *ma_dev;            /* ma_device* */
+    int      ma_init;
+    SysMutex *audio_lock;
+    uint8_t *ring;
+    int      ring_cap;          /* bytes */
+    int      ring_r, ring_w, ring_used;
     int      sample_rate;
-    int      dev_frames;        /* device buffer, in frames (latency estimate) */
-    int      aq_max;            /* max bytes queued in the stream (~400 ms) */
+    int      aq_max;            /* max bytes queued (~300 ms) */
     double   audio_base;
-    volatile unsigned long long samples_written;
+    volatile uint64_t frames_written;
+    volatile uint64_t frames_played;
     volatile int audio_reset_pending;
     double   audio_target;
     int      audio_started;
     uint8_t *aubuf;             /* swresample output, audio thread only */
     int      aubuf_cap;
-    double   aclk_est;          /* smoothed clock (ui thread) */
-    Uint64   aclk_t;
+    double   aclk_est;
+    uint64_t aclk_t;
     int      aclk_valid;
 
     /* no-audio fallback clock (perf counter) */
     double   sys_base;
-    Uint64   sys_t0_ticks;
-    Uint64   pc_freq;
+    uint64_t sys_t0_ticks;
+    uint64_t pc_freq;
     volatile int paused;
-    volatile int clock_sys;     /* audio finished: perf counter takes over */
-    double   pend_target;       /* seek target the ui is catching up to */
+    volatile int clock_sys;
+    double   pend_target;
 
     /* queues and slots (guarded by lock) */
-    SDL_Mutex *lock;
+    SysMutex *lock;
     PktQ     pqv, pqa;
 
     Slot     slot[SLOT_MAX];
     int      slot_n;
-    int      fifo[SLOT_MAX];            /* undisplayed slots, oldest at fifo_r */
+    int      fifo[SLOT_MAX];
     int      fifo_n, fifo_r;
-    double  *kf;                        /* keyframe times from the index (sorted) */
+    double  *kf;
     int      kf_n;
-    YEnt     yh[YH_MAX];                /* history ring (decoded YUV frames) */
+    YEnt     yh[YH_MAX];
     int      yh_cap, yh_n, yh_head;
-    int      yh_pos;                    /* frames stepped back from newest */
-    int      view_slot;                 /* BGRA slot used to show history frames */
-    struct SwsContext *sws_view;        /* ui-thread converter for the view slot */
-    int      shown_slot;                /* -1 = nothing on screen */
+    int      yh_pos;
+    int      view_slot;
+    int      shown_slot;
 
     /* ui state (ui thread only) */
-    SDL_Window *win;
-    float    density;                   /* pixels per window coordinate unit */
+    GLFWwindow *win;
+    float    density;
     int      playing;
     int      loop_file;
-    double   volume;                    /* 0..1 */
+    double   volume;            /* 0..1 */
     int      muted;
     int      fullscreen;
     int      want_quit;
-    Uint64   last_input;
-    Uint64   vol_show_until;            /* volume popup stays until this tick */
+    uint64_t last_input;
+    uint64_t vol_show_until;
     int      bars_visible, mouse_tracked;
     int      hover, hover_down;
-    int      dragging;                  /* 0 none, 1 seek, 2 volume */
+    int      dragging;          /* 0 none, 1 seek, 2 volume */
     double   drag_pos;
     int      pre_click_paused;
     int      dpi;
@@ -187,7 +194,7 @@ typedef struct Player {
     char     time_txt[64];
     int      time_w;
     char     toast[192];
-    Uint64   toast_until;
+    uint64_t toast_until;
     char     title[512];
     int      cursor_hidden;
 
@@ -197,22 +204,49 @@ typedef struct Player {
     int      menu_n;
     Rc       menu_rc;
 
-    void    *fnt_cap, *fnt_bar, *fnt_hint;     /* Font* (ui_draw.c) */
+    void    *fnt_cap, *fnt_bar, *fnt_hint, *fnt_sub;
 
-    /* video geometry / seek state added for the overlay ui */
-    double   vdar, vfd;                 /* display aspect ratio, frame duration */
-    volatile int media_gen;             /* ++ on every successful ff_open */
-    volatile int seek_mode, pend_mode;  /* 0 = land on/after target, 1 = step back */
-    int      pend_slot;                 /* newest catch-up frame while seeking */
-    volatile int stepped;               /* user stepped frames while paused */
+    /* video geometry / seek state */
+    double   vdar, vfd;
+    volatile int media_gen;
+    volatile int seek_mode, pend_mode;
+    int      pend_slot;
+    volatile int stepped;
 
-    int      ctl_hidden;                /* "Toggle Controls" */
+    int      ctl_hidden;
     int      scrub_was_paused;
-    Uint64   last_scrub;
+    uint64_t last_scrub;
     double   scrub_sent;
     int      last_mx, last_my;
     int      ui_last_gen;
     int      ui_last_n;
+
+    /* saved windowed geometry for fullscreen restore */
+    int      win_x, win_y, win_w, win_h;
+
+    /* IPC pending open list */
+    SysMutex *ipc_lock;
+    char    *ipc_list;
+    size_t   ipc_len;
+
+    /* embedded subtitles */
+    SubTrack sub_tracks[SUB_MAX];
+    int      sub_n;
+    int      sub_cur;           /* -1 = off, 0..sub_n-1 = active track */
+    int      ss;                /* active subtitle stream index, -1 = none */
+    AVCodecContext *sctx;
+    SubEnt   sub_q[SUB_Q];
+    int      sub_q_n;
+    char     ui_last_sub[1024];
+
+    /* playback speed & WSOLA time-stretching */
+    double   speed, speed_target;
+    int      wsola_init, wsola_out_r, wsola_out_n;
+    double   wsola_frac;
+    int16_t  wsola_prev[256 * 2];
+    int16_t  wsola_out[2048 * 2];
+    int      rmb_down, rmb_sped_up, rmb_x, rmb_y;
+    uint64_t rmb_down_t, speed_t;
 
     /* app icons, BGRA ico_sz x ico_sz: [0] video, [1] music */
     int      ico_sz;
@@ -225,58 +259,70 @@ extern Player g_player;
 /* ---------------- ff.c ---------------- */
 void   ff_init(Player *p);
 int    ff_open(Player *p, const char *path_utf8);
-void   ff_close(Player *p);             /* unload media, keep playlist */
-void   ff_shutdown(Player *p);          /* unload + free playlist */
+void   ff_close(Player *p);
+void   ff_shutdown(Player *p);
 int    ff_seek(Player *p, double sec);
-int    ff_scrub(Player *p, double sec);       /* exact frame for the seekbar drag */
+int    ff_scrub(Player *p, double sec);
 double ff_clock(Player *p);
 double ff_pos(Player *p);
 void   ff_set_paused(Player *p, int pause);
+void   ff_set_speed(Player *p, double spd);
 void   ff_set_volume(Player *p);
-int    ff_step_fwd(Player *p);          /* 1 = new frame shown */
-int    ff_step_back(Player *p);         /* 1 = older frame shown */
-int    ff_tick(Player *p);              /* 1 = new frame shown (repaint video) */
-int    ff_eop(Player *p);               /* end of playback reached */
-int    ff_at_end(Player *p);            /* everything played (even if paused) */
+int    ff_step_fwd(Player *p);
+int    ff_step_back(Player *p);
+int    ff_tick(Player *p);
+int    ff_eop(Player *p);
+int    ff_at_end(Player *p);
 int    ff_save_frame_png(Player *p, char *out_name, int out_cap);
-int    ff_copy_frame(Player *p);        /* clipboard image */
-/* BGRA -> PNG in memory (malloc'ed *out, free with free()); 0 = ok */
+int    ff_copy_frame(Player *p);
 int    ff_png_from_bgra(const uint8_t *bgra, int w, int h, int stride,
                         int keep_alpha, uint8_t **out, size_t *outsz);
+void   ff_cycle_sub(Player *p);
+void   ff_get_sub(Player *p, char *out, int cap);
+
+/* ---------------- gl_render.c ---------------- */
+int    glr_init(void);
+void   glr_free(void);
+void   glr_set_video_yuv(const AVFrame *yuv);
+void   glr_set_cover_bgra(const uint8_t *bgra, int w, int h, int stride);
+void   glr_clear_media(void);
+void   glr_upload_ui(const uint32_t *bgra, int w, int h, int x, int y, int rw, int rh, int full);
+void   glr_draw(int win_w, int win_h, const Rc *vid_rc, int show_video, int is_cover);
 
 /* ---------------- ui_draw.c ---------------- */
 void   ui_init_fonts(Player *p);
 void   ui_free_fonts(Player *p);
 void   ui_layout(const Player *p, Rc *cap, Rc *video, Rc *bar);
-int    ui_cap_h(const Player *p);      /* caption strip height, px */
+int    ui_cap_h(const Player *p);
 int    ui_hit(Player *p, int x, int y);
-void   ui_paint(Player *p);            /* repaint whatever ui_invalidate marked */
+void   ui_paint(Player *p);
 void   ui_invalidate(Player *p, int video, int chrome);
 void   ui_invalidate_all(Player *p);
 void   ui_invalidate_rect(Player *p, const Rc *r);
 void   ui_fmt_time(char *o, int cap, double s);
 void   ui_gfx_init(void);
 void   ui_gfx_free(void);
-double ui_seek_frac(const Player *p, int x);   /* mouse x -> 0..1 on the seek track */
-double ui_vol_frac(const Player *p, int y);    /* mouse y -> 0..1 on the volume popup */
-void   ui_menu_anchor(const Player *p, int *x, int *y);  /* header menu button */
+double ui_seek_frac(const Player *p, int x);
+double ui_vol_frac(const Player *p, int y);
+void   ui_menu_anchor(const Player *p, int *x, int *y);
 void   ui_menu_place(Player *p, int x, int y, int right_align);
-int    ui_menu_hit(const Player *p, int x, int y);       /* item index or -1 */
-void   ui_render_icon(int music, int size, uint32_t *px);  /* procedural icon */
+int    ui_menu_hit(const Player *p, int x, int y);
+void   ui_render_icon(int music, int size, uint32_t *px);
 
 /* ---------------- ui_core.c ---------------- */
 void   ui_toast(Player *p, const char *fmt, ...);
+void   ui_drain_ipc(Player *p);
 
 /* ---------------- plat.c ---------------- */
-/* 1 = files were handed to the running instance, exit now.
- * 0 = this is the only instance; a listener posts UEV_OPEN events. */
 int    plat_single_instance(char (*files)[PATHLEN], int n);
 void   plat_ipc_stop(void);
 int    plat_find_font(char *out, int cap);
-void   plat_post_open(const char *list, size_t len);   /* queue a UEV_OPEN event */
-void   plat_icons(Player *p);           /* fills ico_sz / ico_px */
+void   plat_post_open(const char *list, size_t len);
+void   plat_icons(Player *p);
 void   plat_window_icon(Player *p, int music);
 int    plat_clip_image(Player *p, const uint8_t *bgra, int w, int h, int stride);
+int    plat_open_dialog(Player *p, char (*out)[PATHLEN], int max_files);
+int    plat_url_dialog(Player *p, char *out, int cap);
 
 #ifdef __cplusplus
 }

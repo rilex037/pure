@@ -1,5 +1,14 @@
-Pure Player 1.0.2 uses:
-- FFmpeg (LGPL 2.1+), loaded as shared libraries. Windows DLLs: LGPL shared build n8.1 from
-  https://github.com/BtbN/FFmpeg-Builds . Linux: the system libav* packages.
-- SDL 3.4.8 (zlib license), linked statically. https://libsdl.org
-- stb_truetype.h (public domain / MIT), src/stb_truetype.h.
+PurePlayer v2.0.0 Third-Party Notices
+
+1. FFmpeg (libavformat, libavcodec, libswscale, libswresample, libavutil)
+   License: LGPL v2.1+ / GPL (depending on FFmpeg build configuration)
+   See licenses/FFmpeg-LICENSE.txt
+
+2. GLFW 3.4
+   License: zlib/libpng license
+
+3. miniaudio
+   License: Public Domain (Unlicense) / MIT-0
+
+4. stb_truetype.h
+   License: Public Domain (Unlicense) / MIT

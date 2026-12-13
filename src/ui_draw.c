@@ -238,11 +238,11 @@ static void font_load(void)
         return;
     if (!plat_find_font(path, sizeof path))
         return;
-    g_fdata = (unsigned char *)SDL_LoadFile(path, &sz);
+    g_fdata = (unsigned char *)sys_load_file(path, &sz);
     if (!g_fdata)
         return;
     if (!stbtt_InitFont(&g_fi, g_fdata, stbtt_GetFontOffsetForIndex(g_fdata, 0))) {
-        SDL_free(g_fdata);
+        free(g_fdata);
         g_fdata = NULL;
         return;
     }
@@ -403,51 +403,35 @@ static void text_draw(Font *f, const char *s, Rc r, int fl, uint32_t col)
 
 /* ---------------- buffers ---------------- */
 
-static uint32_t *g_cbits, *g_bbits;     /* video cache, back buffer */
-static SDL_Surface *g_bsurf;            /* g_bbits wrapped for blitting */
+static uint32_t *g_bbits;               /* BGRA UI overlay buffer */
 static int g_bw, g_bh;
-static int g_cdirty = 1;
-static struct SwsContext *g_usws;       /* frame -> display size scaler */
 static Rc g_dirty;
 static int g_have_dirty;
+static int g_frame_dirty;
 
 void ui_gfx_init(void)
 {
 }
 
-/* returns 1 when the buffers were (re)allocated */
+/* returns 1 when the buffer was (re)allocated */
 static int ensure_buffers(int w, int h)
 {
-    if (g_cbits && g_bbits && w == g_bw && h == g_bh)
+    if (g_bbits && w == g_bw && h == g_bh)
         return 0;
-    SDL_DestroySurface(g_bsurf);
-    g_bsurf = NULL;
-    free(g_cbits);
     free(g_bbits);
-    g_cbits = (uint32_t *)calloc((size_t)w * h, 4);
     g_bbits = (uint32_t *)calloc((size_t)w * h, 4);
     g_bw = w;
     g_bh = h;
-    g_cdirty = 1;
-    if (g_bbits) {
-        g_bsurf = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_XRGB8888, g_bbits, w * 4);
-        if (g_bsurf)
-            SDL_SetSurfaceBlendMode(g_bsurf, SDL_BLENDMODE_NONE);
-    }
     return 1;
 }
 
 void ui_gfx_free(void)
 {
-    SDL_DestroySurface(g_bsurf);
-    g_bsurf = NULL;
-    free(g_cbits);
     free(g_bbits);
-    g_cbits = g_bbits = NULL;
-    sws_freeContext(g_usws);
-    g_usws = NULL;
+    g_bbits = NULL;
+    g_bw = g_bh = 0;
     if (g_fdata) {
-        SDL_free(g_fdata);
+        free(g_fdata);
         g_fdata = NULL;
         g_fok = 0;
     }
@@ -460,7 +444,7 @@ typedef struct {
     int  has_cap, has_bar;
     Rc c_full, c_menu, c_min, c_max, c_close;
     Rc b_prev, b_play, b_stop, b_next;
-    Rc seek, seek_hit, time, b_loop, b_vol;
+    Rc seek, seek_hit, time, b_cc, b_loop, b_vol;
     Rc pop, pop_hit, pop_track;
 } BL;
 
@@ -476,7 +460,7 @@ static void win_size(const Player *p, int *w, int *h)
 {
     *w = *h = 0;
     if (p->win)
-        SDL_GetWindowSizeInPixels(p->win, w, h);
+        glfwGetFramebufferSize(p->win, w, h);
 }
 
 static void bar_calc(const Player *p, BL *L)
@@ -531,6 +515,8 @@ static void bar_calc(const Player *p, BL *L)
         rc_set(&L->b_vol, xr - bs, by, xr, by + bhh);
         xr -= bs + gap;
         rc_set(&L->b_loop, xr - bs, by, xr, by + bhh);
+        xr -= bs + gap;
+        rc_set(&L->b_cc, xr - bs, by, xr, by + bhh);
         xr -= bs + S_(8);
         int tw = (p->dur >= 3600) ? g_tw_long : g_tw_short;
         if (tw <= 0)
@@ -560,7 +546,7 @@ static void bar_calc(const Player *p, BL *L)
 static int vol_visible(const Player *p)
 {
     return p->hover == HT_VOL || p->hover == HT_VOL_TRACK || p->dragging == 2 ||
-           (p->vol_show_until && p->vol_show_until > SDL_GetTicks());
+           (p->vol_show_until && p->vol_show_until > sys_ticks_ms());
 }
 
 void ui_layout(const Player *p, Rc *cap, Rc *video, Rc *bar)
@@ -596,7 +582,7 @@ void ui_invalidate_all(Player *p)
     Rc r;
     win_size(p, &W, &H);
     rc_set(&r, 0, 0, W, H);
-    g_cdirty = 1;
+    g_frame_dirty = 1;
     g_have_dirty = 0;
     ui_invalidate_rect(p, &r);
 }
@@ -607,10 +593,10 @@ void ui_invalidate(Player *p, int video, int chrome)
         return;
     BL L;
     bar_calc(p, &L);
-    if (video) {                    /* 1 = new frame, 2 = repaint only */
-        if (video == 1)
-            g_cdirty = 1;
-        ui_invalidate_rect(p, &L.vid);
+    if (video) {
+        g_frame_dirty = 1;
+        if (!p->playing)
+            ui_invalidate_rect(p, &L.vid);
     }
     if (chrome) {                   /* 1 = header + bar, 2 = bar only */
         if (L.has_cap && chrome != 2)
@@ -618,6 +604,13 @@ void ui_invalidate(Player *p, int video, int chrome)
         if (L.has_bar) {
             ui_invalidate_rect(p, &L.ov);
             ui_invalidate_rect(p, &L.pop);
+        }
+        if (!L.has_bar || (p->playing && p->sub_cur >= 0)) {
+            Rc sr = L.vid;
+            int band = S_(280);
+            if (sr.bottom - sr.top > band)
+                sr.top = sr.bottom - band;
+            ui_invalidate_rect(p, &sr);
         }
     }
 }
@@ -644,6 +637,7 @@ int ui_hit(Player *p, int x, int y)
             if (PIN(L.b_next, x, y)) return HT_BAR_NEXT;
             if (PIN(L.b_vol, x, y))  return HT_VOL;
             if (PIN(L.b_loop, x, y)) return HT_LOOP;
+            if (PIN(L.b_cc, x, y))   return HT_CC;
             if (PIN(L.seek_hit, x, y)) return HT_SEEK;
             if (PIN(L.time, x, y))   return HT_TIME;
             return HT_NONE;
@@ -691,6 +685,7 @@ void ui_init_fonts(Player *p)
     p->fnt_cap  = font_make(S_(12));
     p->fnt_bar  = font_make(S_(12));
     p->fnt_hint = font_make(S_(15));
+    p->fnt_sub  = font_make(S_(38));
     g_tw_short = text_w((Font *)p->fnt_bar, "88:88/88:88") + S_(6);
     g_tw_long = text_w((Font *)p->fnt_bar, "88:88:88/88:88:88") + S_(6);
 }
@@ -700,7 +695,8 @@ void ui_free_fonts(Player *p)
     font_free((Font *)p->fnt_cap);
     font_free((Font *)p->fnt_bar);
     font_free((Font *)p->fnt_hint);
-    p->fnt_cap = p->fnt_bar = p->fnt_hint = NULL;
+    font_free((Font *)p->fnt_sub);
+    p->fnt_cap = p->fnt_bar = p->fnt_hint = p->fnt_sub = NULL;
 }
 
 void ui_fmt_time(char *o, int cap, double s)
@@ -845,6 +841,8 @@ static void glyph_close(float cx, float cy, float s, uint32_t c)
     gline(cx - h, cy + h, cx + h, cy - h, pw, c);
 }
 
+
+
 /* ---------------- procedural app icon ---------------- */
 
 void ui_render_icon(int music, int size, uint32_t *px)
@@ -903,67 +901,6 @@ static Rc fit_rect(double dar, const Rc *a)
     return o;
 }
 
-static void fill_cache(const Rc *r, uint32_t c)
-{
-    int x, y;
-    Rc a, all;
-    rc_set(&all, 0, 0, g_bw, g_bh);
-    if (!rc_isect(&a, r, &all))
-        return;
-    for (y = a.top; y < a.bottom; y++) {
-        uint32_t *d = g_cbits + (size_t)y * g_bw;
-        for (x = a.left; x < a.right; x++)
-            d[x] = c;
-    }
-}
-
-static void render_cache(Player *p, const BL *L)
-{
-    Rc all;
-    rc_set(&all, 0, 0, g_bw, g_bh);
-
-    AVFrame *fr = NULL;
-    double dar = 0;
-    if (p->shown_slot >= 0 && p->slot[p->shown_slot].bgra) {
-        fr = p->slot[p->shown_slot].bgra;
-        dar = (p->vdar > 0) ? p->vdar : (double)fr->width / fr->height;
-    } else if (p->playing && p->vs < 0 && p->cover && p->cover->height > 0) {
-        fr = p->cover;                      /* audio file: show its cover art */
-        dar = (double)fr->width / fr->height;
-    }
-    if (fr) {
-        Rc f = fit_rect(dar, &L->vid);
-        int dw = f.right - f.left, dh = f.bottom - f.top;
-        if (dw > 0 && dh > 0) {
-            /* black bars only where the picture doesn't reach */
-            Rc t = all, b = all, l = all, r = all;
-            t.bottom = f.top;
-            b.top = f.bottom;
-            l.top = f.top; l.bottom = f.bottom; l.right = f.left;
-            r.top = f.top; r.bottom = f.bottom; r.left = f.right;
-            fill_cache(&t, COL_VIDEO); fill_cache(&b, COL_VIDEO);
-            fill_cache(&l, COL_VIDEO); fill_cache(&r, COL_VIDEO);
-
-            /* scale straight into the cache bitmap with swscale (SIMD) */
-            g_usws = sws_getCachedContext(g_usws, fr->width, fr->height,
-                         AV_PIX_FMT_BGRA, dw, dh, AV_PIX_FMT_BGRA,
-                         (dw < fr->width) ? SWS_AREA : SWS_BILINEAR,
-                         NULL, NULL, NULL);
-            if (g_usws && f.left >= 0 && f.top >= 0 &&
-                f.right <= g_bw && f.bottom <= g_bh) {
-                uint8_t *dst[4] = { (uint8_t *)g_cbits +
-                                    (size_t)f.top * g_bw * 4 + (size_t)f.left * 4,
-                                    NULL, NULL, NULL };
-                int dls[4] = { g_bw * 4, 0, 0, 0 };
-                sws_scale(g_usws, (const uint8_t *const *)fr->data, fr->linesize,
-                          0, fr->height, dst, dls);
-                return;
-            }
-        }
-    }
-    fill_cache(&all, COL_VIDEO);
-}
-
 /* ---------------- overlay pieces ---------------- */
 
 static void paint_gradient(const Rc *clip, const Rc *ov)
@@ -974,16 +911,12 @@ static void paint_gradient(const Rc *clip, const Rc *ov)
         return;
     for (y = r.top; y < r.bottom; y++) {
         double t = (double)(y - ov->top + 1) / (double)oh;
-        int a = (int)(256.0 * 0.84 * pow(t, 1.3) + 0.5);
-        int inv = 256 - a;
+        int a = (int)(255.0 * 0.84 * pow(t, 1.3) + 0.5);
+        if (a > 255) a = 255;
+        uint32_t col = ARGB(a, 14, 12, 12);
         uint32_t *px = g_bbits + (size_t)y * g_bw + r.left;
-        for (x = r.left; x < r.right; x++, px++) {
-            uint32_t c = *px;
-            uint32_t b = ((c & 255) * inv + 12 * a) >> 8;
-            uint32_t g = (((c >> 8) & 255) * inv + 12 * a) >> 8;
-            uint32_t rr = (((c >> 16) & 255) * inv + 14 * a) >> 8;
-            *px = 0xFF000000u | (rr << 16) | (g << 8) | b;
-        }
+        for (x = r.left; x < r.right; x++)
+            *px++ = col;
     }
 }
 
@@ -1029,7 +962,7 @@ static void draw_header(Player *p, const BL *L)
 {
     float cx, cy, s = SF(10);
     int cap_h = L->cap.bottom - L->cap.top;
-    int maxed = (SDL_GetWindowFlags(p->win) & SDL_WINDOW_MAXIMIZED) != 0;
+    int maxed = glfwGetWindowAttrib(p->win, GLFW_MAXIMIZED) != 0;
     uint32_t hov = PX(28, 28, 28), dn = PX(46, 46, 46);
 
     fill_rgb(&L->cap, COL_CAPTION);
@@ -1100,6 +1033,10 @@ static void draw_bar(Player *p, const BL *L)
     hbg(&L->b_next, can_next && p->hover == HT_BAR_NEXT);
     glyph_next(cx, cy, s, can_next ? A_TEXT : A_OFF);
 
+    hbg(&L->b_cc, p->sub_n > 0 && p->hover == HT_CC);
+    text_in("CC", L->b_cc, TF_CENTER | TF_VCENTER, p->fnt_cap,
+            p->sub_cur >= 0 ? COL_ACCENT : (p->sub_n > 0 ? COL_TEXT : A_OFF));
+
     rect_center(&L->b_loop, &cx, &cy);
     hbg(&L->b_loop, p->hover == HT_LOOP);
     glyph_loop(cx, cy, s, p->loop_file ? A_ACCENT : A_TEXT);
@@ -1148,7 +1085,7 @@ static void draw_popup(Player *p, const BL *L)
 
 static void draw_toast(Player *p, const BL *L)
 {
-    if (!p->toast[0] || SDL_GetTicks() >= p->toast_until)
+    if (!p->toast[0] || sys_ticks_ms() >= p->toast_until)
         return;
     int tw = text_w((Font *)p->fnt_bar, p->toast);
     int th = ((Font *)p->fnt_bar) ? ((Font *)p->fnt_bar)->asc - ((Font *)p->fnt_bar)->desc : S_(16);
@@ -1252,76 +1189,170 @@ static void draw_menu(Player *p)
 
 void ui_paint(Player *p)
 {
-    int W, H, y, w, h;
-    Rc rc, pr;
-    if (!g_have_dirty || !p->win)
+    int W, H, y, w, h, full_upload = 0;
+    Rc rc, pr, vid_rc;
+    BL L;
+    int show_video = 0, is_cover = 0;
+
+    if ((!g_have_dirty && !g_frame_dirty) || !p->win)
         return;
     win_size(p, &W, &H);
-    rc_set(&rc, 0, 0, W, H);
-    if (W <= 0 || H <= 0 || !rc_isect(&pr, &g_dirty, &rc)) {
+    if (W <= 0 || H <= 0) {
         g_have_dirty = 0;
+        g_frame_dirty = 0;
         return;
     }
-    g_have_dirty = 0;
-    if (ensure_buffers(W, H))
-        pr = rc;
-    if (!g_cbits || !g_bbits || !g_bsurf)
+    rc_set(&rc, 0, 0, W, H);
+    if (ensure_buffers(W, H)) {
+        g_dirty = rc;
+        g_have_dirty = 1;
+        full_upload = 1;
+    }
+    if (!g_bbits)
         return;
 
-    BL L;
     bar_calc(p, &L);
-    if (g_cdirty) {
-        render_cache(p, &L);
-        g_cdirty = 0;
-    }
-    w = pr.right - pr.left;
-    h = pr.bottom - pr.top;
-    for (y = pr.top; y < pr.bottom; y++)
-        memcpy(g_bbits + (size_t)y * g_bw + pr.left,
-               g_cbits + (size_t)y * g_bw + pr.left, (size_t)w * 4);
 
-    FB = g_bbits;
-    FW = g_bw;
-    FH = g_bh;
-    CLIP = pr;
+    if (g_have_dirty && rc_isect(&pr, &g_dirty, &rc)) {
+        g_have_dirty = 0;
+        w = pr.right - pr.left;
+        h = pr.bottom - pr.top;
+        for (y = pr.top; y < pr.bottom; y++)
+            memset(g_bbits + (size_t)y * g_bw + pr.left, 0, (size_t)w * 4);
 
-    if (!p->playing) {
-        Rc vr = L.vid;
-        text_in("Drop a file here, or press O to open", vr,
-                TF_CENTER | TF_VCENTER, p->fnt_hint, COL_DIM);
-    }
-    if (L.has_bar)
-        paint_gradient(&pr, &L.ov);
-    if (L.has_cap)
-        draw_header(p, &L);
-    if (L.has_bar) {
-        draw_bar(p, &L);
-        draw_popup(p, &L);
-    }
-    draw_toast(p, &L);
-    draw_menu(p);
+        FB = g_bbits;
+        FW = g_bw;
+        FH = g_bh;
+        CLIP = pr;
 
-    if (!p->fullscreen && !(SDL_GetWindowFlags(p->win) & SDL_WINDOW_MAXIMIZED)) {
-        uint32_t bc = PX(58, 58, 60);           /* 1 px window outline */
-        Rc t, b, l, r;
-        rc_set(&t, 0, 0, W, 1);
-        rc_set(&b, 0, H - 1, W, H);
-        rc_set(&l, 0, 0, 1, H);
-        rc_set(&r, W - 1, 0, W, H);
-        fill_rgb(&t, bc); fill_rgb(&b, bc); fill_rgb(&l, bc); fill_rgb(&r, bc);
-    }
-
-    {
-        SDL_Surface *ws = SDL_GetWindowSurface(p->win);
-        if (ws && (ws->w != W || ws->h != H)) {     /* stale after a programmatic resize */
-            SDL_DestroyWindowSurface(p->win);
-            ws = SDL_GetWindowSurface(p->win);
+        if (!p->playing) {
+            Rc vr = L.vid;
+            text_in("Drop a file here, or press O to open", vr,
+                    TF_CENTER | TF_VCENTER, p->fnt_hint, COL_DIM);
         }
-        if (ws && ws->w == W && ws->h == H) {
-            SDL_Rect sr;
-            sr.x = pr.left; sr.y = pr.top; sr.w = w; sr.h = h;
-            SDL_BlitSurface(g_bsurf, &sr, ws, &sr);
-            SDL_UpdateWindowSurfaceRects(p->win, &sr, 1);
+        if (L.has_bar)
+            paint_gradient(&pr, &L.ov);
+        if (L.has_cap)
+            draw_header(p, &L);
+        if (L.has_bar) {
+            draw_bar(p, &L);
+            draw_popup(p, &L);
         }
+        if (p->playing && p->sub_cur >= 0) {
+            char sub[1024];
+            ff_get_sub(p, sub, sizeof sub);
+            if (sub[0]) {
+                Font *f = (Font *)(p->fnt_sub ? p->fnt_sub : p->fnt_bar);
+                int line_h = f ? (f->asc - f->desc + S_(4)) : S_(42);
+                int max_w = (L.vid.right - L.vid.left) - S_(48);
+                int bot = (L.has_bar ? L.bar.top : L.vid.bottom) - S_(26);
+                if (max_w > S_(80)) {
+                    const char *lines[4];
+                    int lens[4], nl = 0;
+                    const char *q = sub;
+                    while (*q && nl < 4) {
+                        const char *nlc = strchr(q, '\n');
+                        int len = nlc ? (int)(nlc - q) : (int)strlen(q);
+                        lines[nl] = q;
+                        lens[nl] = len;
+                        nl++;
+                        if (!nlc) break;
+                        q = nlc + 1;
+                    }
+                    if (nl > 0) {
+                        int top_y = bot - nl * line_h;
+                        float r1 = fmaxf(1.0f, SF(1.5));
+                        float r2 = fmaxf(2.0f, SF(3.0));
+                        static const float cx12[12] = {
+                            1.000f, 0.866f, 0.500f, 0.000f, -0.500f, -0.866f,
+                           -1.000f,-0.866f,-0.500f, 0.000f,  0.500f,  0.866f
+                        };
+                        static const float cy12[12] = {
+                            0.000f, 0.500f, 0.866f, 1.000f,  0.866f,  0.500f,
+                            0.000f,-0.500f,-0.866f,-1.000f, -0.866f, -0.500f
+                        };
+                        static const float cx8[8] = {
+                            1.000f, 0.707f, 0.000f, -0.707f, -1.000f, -0.707f, 0.000f, 0.707f
+                        };
+                        static const float cy8[8] = {
+                            0.000f, 0.707f, 1.000f,  0.707f,  0.000f, -0.707f,-1.000f,-0.707f
+                        };
+                        uint32_t fg = ARGB(255, 255, 255, 255);
+                        uint32_t c2 = ARGB(38, 0, 0, 0);
+                        uint32_t c1 = ARGB(72, 0, 0, 0);
+                        for (int li = 0; li < nl; li++) {
+                            char tmp[512];
+                            int cp = lens[li] < 511 ? lens[li] : 511;
+                            memcpy(tmp, lines[li], (size_t)cp); tmp[cp] = 0;
+                            int y0 = top_y + li * line_h;
+                            for (int k = 0; k < 12; k++) {
+                                Rc lr;
+                                int dx = (int)lroundf(cx12[k] * r2);
+                                int dy = (int)lroundf(cy12[k] * r2);
+                                rc_set(&lr, L.vid.left + S_(24) + dx, y0 + dy,
+                                       L.vid.right - S_(24) + dx, y0 + line_h + dy);
+                                text_in(tmp, lr, TF_CENTER | TF_VCENTER | TF_ELLIPSIS, f, c2);
+                            }
+                            for (int k = 0; k < 8; k++) {
+                                Rc lr;
+                                int dx = (int)lroundf(cx8[k] * r1);
+                                int dy = (int)lroundf(cy8[k] * r1);
+                                rc_set(&lr, L.vid.left + S_(24) + dx, y0 + dy,
+                                       L.vid.right - S_(24) + dx, y0 + line_h + dy);
+                                text_in(tmp, lr, TF_CENTER | TF_VCENTER | TF_ELLIPSIS, f, c1);
+                            }
+                            {
+                                Rc lr;
+                                rc_set(&lr, L.vid.left + S_(24), y0,
+                                       L.vid.right - S_(24), y0 + line_h);
+                                text_in(tmp, lr, TF_CENTER | TF_VCENTER | TF_ELLIPSIS, f, fg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        draw_toast(p, &L);
+        draw_menu(p);
+
+        if (!p->fullscreen && !glfwGetWindowAttrib(p->win, GLFW_MAXIMIZED)) {
+            uint32_t bc = PX(58, 58, 60);           /* 1 px window outline */
+            Rc t, b, l, r;
+            rc_set(&t, 0, 0, W, 1);
+            rc_set(&b, 0, H - 1, W, H);
+            rc_set(&l, 0, 0, 1, H);
+            rc_set(&r, W - 1, 0, W, H);
+            fill_rgb(&t, bc); fill_rgb(&b, bc); fill_rgb(&l, bc); fill_rgb(&r, bc);
+        }
+        glr_upload_ui(g_bbits, W, H, pr.left, pr.top, w, h, full_upload);
+    } else {
+        g_have_dirty = 0;
     }
+    int need_upload = g_frame_dirty;
+    g_frame_dirty = 0;
+
+    rc_set(&vid_rc, 0, 0, 0, 0);
+    if (p->playing) {
+        if (p->shown_slot >= 0 && p->slot[p->shown_slot].yuv) {
+            AVFrame *yf = p->slot[p->shown_slot].yuv;
+            double dar = (p->vdar > 0) ? p->vdar : (double)yf->width / yf->height;
+            if (need_upload)
+                glr_set_video_yuv(yf);
+            vid_rc = fit_rect(dar, &L.vid);
+            show_video = 1;
+        } else if (p->vs < 0 && p->cover && p->cover->height > 0) {
+            double dar = (double)p->cover->width / p->cover->height;
+            if (need_upload)
+                glr_set_cover_bgra(p->cover->data[0], p->cover->width, p->cover->height,
+                                   p->cover->linesize[0]);
+            vid_rc = fit_rect(dar, &L.vid);
+            show_video = 1;
+            is_cover = 1;
+        }
+    } else if (need_upload) {
+        glr_clear_media();
+    }
+
+    glr_draw(W, H, &vid_rc, show_video, is_cover);
+    glfwSwapBuffers(p->win);
 }

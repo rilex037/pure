@@ -1,9 +1,16 @@
-/* plat.c - the few things SDL does not cover: single-instance hand-off,
- * app icons, system font lookup, image clipboard.
- * Windows: named pipe + mutex, resource icons, CF_DIB.
- * Linux:   unix socket + flock, procedural icons, image/png clipboard.
+/* plat.c - platform services: single-instance IPC, app icons, system font lookup,
+ * native file open dialog, image clipboard.
+ * Windows: named pipe + mutex, resource icons, GetOpenFileNameW, CF_DIB.
+ * Linux:   unix socket + flock, procedural GLFW icons, zenity/kdialog, xclip/wl-copy.
  */
+#ifdef _WIN32
+#define GLFW_EXPOSE_NATIVE_WIN32
+#endif
 #include "player.h"
+#ifdef _WIN32
+#include <GLFW/glfw3native.h>
+#include <commdlg.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +25,7 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/stat.h>
 #endif
 
 /* ---------------- shared helpers ---------------- */
@@ -45,31 +53,33 @@ static char *pack_files(char (*files)[PATHLEN], int n, size_t *len)
 /* hand a received list to the ui thread */
 void plat_post_open(const char *data, size_t len)
 {
-    SDL_Event e;
+    Player *p = &g_player;
     char *copy = (char *)calloc(len + 2, 1);
     if (!copy)
         return;
     memcpy(copy, data, len);
-    SDL_zero(e);
-    e.type = SDL_EVENT_USER;
-    e.user.code = UEV_OPEN;
-    e.user.data1 = copy;
-    if (!SDL_PushEvent(&e))
-        free(copy);
+    if (p->ipc_lock)
+        sys_mutex_lock(p->ipc_lock);
+    free(p->ipc_list);
+    p->ipc_list = copy;
+    p->ipc_len = len;
+    if (p->ipc_lock)
+        sys_mutex_unlock(p->ipc_lock);
+    glfwPostEmptyEvent();
 }
 
 #ifndef _WIN32
 static int file_exists(const char *path)
 {
-    SDL_PathInfo pi;
-    return SDL_GetPathInfo(path, &pi) && pi.type == SDL_PATHTYPE_FILE;
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 #endif
 
 #define IPC_MAX (4u << 20)
 
 static volatile int g_stop;
-static SDL_Thread *g_ipc_th;
+static SysThread *g_ipc_th;
 
 /* ============================== Windows ============================== */
 #ifdef _WIN32
@@ -79,7 +89,7 @@ static SDL_Thread *g_ipc_th;
 static HANDLE g_mutex, g_pipe;
 static HICON g_hbig[2], g_hsmall[2];
 
-static int SDLCALL ipc_thread(void *arg)
+static int ipc_thread(void *arg)
 {
     (void)arg;
     for (;;) {
@@ -143,7 +153,7 @@ int plat_single_instance(char (*files)[PATHLEN], int n)
                               PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                               1, 0, 65536, 0, NULL);
     if (g_pipe != INVALID_HANDLE_VALUE)
-        g_ipc_th = SDL_CreateThread(ipc_thread, "ipc", NULL);
+        g_ipc_th = sys_thread_create(ipc_thread, NULL);
     return 0;
 }
 
@@ -155,7 +165,7 @@ void plat_ipc_stop(void)
         h = CreateFileW(PIPE_NAME, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
         if (h != INVALID_HANDLE_VALUE)
             CloseHandle(h);                     /* wakes ConnectNamedPipe */
-        SDL_WaitThread(g_ipc_th, NULL);
+        sys_thread_join(g_ipc_th);
         g_ipc_th = NULL;
     }
     if (g_pipe && g_pipe != INVALID_HANDLE_VALUE)
@@ -261,8 +271,7 @@ void plat_icons(Player *p)
 
 void plat_window_icon(Player *p, int music)
 {
-    HWND hwnd = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(p->win),
-                                             SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    HWND hwnd = p->win ? glfwGetWin32Window(p->win) : NULL;
     int i = music ? 1 : 0;
     if (!hwnd)
         return;
@@ -274,8 +283,7 @@ void plat_window_icon(Player *p, int music)
 
 int plat_clip_image(Player *p, const uint8_t *bgra, int w, int h, int stride)
 {
-    HWND hwnd = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(p->win),
-                                             SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    HWND hwnd = p->win ? glfwGetWin32Window(p->win) : NULL;
     size_t sz = 40 + (size_t)w * h * 4;
     HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sz);
     uint8_t *base, *dst;
@@ -324,6 +332,185 @@ int plat_clip_image(Player *p, const uint8_t *bgra, int w, int h, int stride)
     return 0;
 }
 
+int plat_open_dialog(Player *p, char (*out)[PATHLEN], int max_files)
+{
+    wchar_t *wbuf = (wchar_t *)calloc(32768, sizeof(wchar_t));
+    OPENFILENAMEW ofn;
+    int count = 0;
+    if (!wbuf)
+        return 0;
+    ZeroMemory(&ofn, sizeof ofn);
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = p->win ? glfwGetWin32Window(p->win) : NULL;
+    ofn.lpstrFilter =
+        L"Media files\0*.mp4;*.m4v;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.mts;*.mpg;*.mpeg;*.3gp;*.ogv;*.m2ts;*.vob;*.mp3;*.flac;*.wav;*.m4a;*.aac;*.opus;*.ogg;*.wma\0"
+        L"Video\0*.mp4;*.m4v;*.mkv;*.webm;*.avi;*.mov;*.flv;*.wmv;*.ts;*.mts;*.mpg;*.mpeg;*.3gp;*.ogv;*.m2ts;*.vob\0"
+        L"Audio\0*.mp3;*.flac;*.wav;*.m4a;*.aac;*.opus;*.ogg;*.wma\0"
+        L"All files\0*.*\0\0";
+    ofn.lpstrFile = wbuf;
+    ofn.nMaxFile = 32768;
+    ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetOpenFileNameW(&ofn)) {
+        wchar_t *dir = wbuf;
+        wchar_t *next = dir + wcslen(dir) + 1;
+        if (*next == 0) {
+            if (count < max_files && w2u8(dir, out[count], PATHLEN))
+                count++;
+        } else {
+            char dir_u8[PATHLEN];
+            if (w2u8(dir, dir_u8, sizeof dir_u8)) {
+                size_t dlen = strlen(dir_u8);
+                int has_sep = (dlen > 0 && (dir_u8[dlen - 1] == '\\' || dir_u8[dlen - 1] == '/'));
+                while (*next && count < max_files) {
+                    char fn_u8[PATHLEN];
+                    if (w2u8(next, fn_u8, sizeof fn_u8)) {
+                        size_t flen = strlen(fn_u8);
+                        size_t sep = has_sep ? 0 : 1;
+                        if (dlen + sep + flen < PATHLEN) {
+                            memcpy(out[count], dir_u8, dlen);
+                            if (sep) out[count][dlen] = '\\';
+                            memcpy(out[count] + dlen + sep, fn_u8, flen + 1);
+                            count++;
+                        }
+                    }
+                    next += wcslen(next) + 1;
+                }
+            }
+        }
+    }
+    free(wbuf);
+    return count;
+}
+
+
+typedef struct {
+    HWND edit;
+    int ok;
+    int done;
+    wchar_t buf[PATHLEN];
+} UrlDlgState;
+
+static LRESULT CALLBACK url_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    UrlDlgState *st = (UrlDlgState *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE: {
+        CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+        st = (UrlDlgState *)cs->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)st);
+        break;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK && st) {
+            GetWindowTextW(st->edit, st->buf, PATHLEN);
+            st->ok = 1;
+            st->done = 1;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (LOWORD(wp) == IDCANCEL && st) {
+            st->ok = 0;
+            st->done = 1;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        if (st) { st->ok = 0; st->done = 1; }
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int plat_url_dialog(Player *p, char *out, int cap)
+{
+    static int reg = 0;
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    HWND owner = p->win ? glfwGetWin32Window(p->win) : NULL;
+    UrlDlgState st;
+    memset(&st, 0, sizeof st);
+    if (!reg) {
+        WNDCLASSW wc;
+        ZeroMemory(&wc, sizeof wc);
+        wc.lpfnWndProc = url_dlg_proc;
+        wc.hInstance = hi;
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+        wc.lpszClassName = L"PurePlayerUrlDlg";
+        RegisterClassW(&wc);
+        reg = 1;
+    }
+    int w = 480, h = 132, x = 100, y = 100;
+    RECT rc;
+    if (owner && GetWindowRect(owner, &rc)) {
+        x = rc.left + ((rc.right - rc.left) - w) / 2;
+        y = rc.top + ((rc.bottom - rc.top) - h) / 2;
+    }
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"PurePlayerUrlDlg", L"Open Stream URL",
+                               WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                               x, y, w, h, owner, NULL, hi, &st);
+    if (!dlg)
+        return 0;
+    HFONT fnt = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    HWND lbl = CreateWindowW(L"STATIC", L"Enter media or stream URL (http://, https://, rtsp://):",
+                             WS_CHILD | WS_VISIBLE, 14, 12, w - 36, 18, dlg, NULL, hi, NULL);
+    st.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                              14, 34, w - 36, 24, dlg, (HMENU)100, hi, NULL);
+    HWND bok = CreateWindowW(L"BUTTON", L"Open",
+                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                             w - 190, 68, 80, 26, dlg, (HMENU)IDOK, hi, NULL);
+    HWND bcan = CreateWindowW(L"BUTTON", L"Cancel",
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                              w - 102, 68, 80, 26, dlg, (HMENU)IDCANCEL, hi, NULL);
+    SendMessageW(lbl, WM_SETFONT, (WPARAM)fnt, TRUE);
+    SendMessageW(st.edit, WM_SETFONT, (WPARAM)fnt, TRUE);
+    SendMessageW(bok, WM_SETFONT, (WPARAM)fnt, TRUE);
+    SendMessageW(bcan, WM_SETFONT, (WPARAM)fnt, TRUE);
+
+    if (OpenClipboard(dlg)) {
+        HANDLE hcb = GetClipboardData(CF_UNICODETEXT);
+        if (hcb) {
+            const wchar_t *cb = (const wchar_t *)GlobalLock(hcb);
+            if (cb && (wcsstr(cb, L"http://") == cb || wcsstr(cb, L"https://") == cb ||
+                       wcsstr(cb, L"rtsp://") == cb || wcsstr(cb, L"rtmp://") == cb)) {
+                SetWindowTextW(st.edit, cb);
+                SendMessageW(st.edit, EM_SETSEL, 0, -1);
+            }
+            if (cb) GlobalUnlock(hcb);
+        }
+        CloseClipboard();
+    }
+
+    if (owner) EnableWindow(owner, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    SetFocus(st.edit);
+
+    MSG m;
+    while (!st.done && GetMessageW(&m, NULL, 0, 0) > 0) {
+        if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN) {
+            SendMessageW(dlg, WM_COMMAND, IDOK, 0);
+            continue;
+        }
+        if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) {
+            SendMessageW(dlg, WM_COMMAND, IDCANCEL, 0);
+            continue;
+        }
+        if (!IsDialogMessageW(dlg, &m)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    if (owner) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+    if (st.ok && st.buf[0] && w2u8(st.buf, out, cap))
+        return out[0] != 0;
+    return 0;
+}
+
 /* ============================== Linux / other ============================== */
 #else
 
@@ -356,7 +543,7 @@ static int sock_connect(void)
     return fd;
 }
 
-static int SDLCALL ipc_thread(void *arg)
+static int ipc_thread(void *arg)
 {
     (void)arg;
     while (!g_stop) {
@@ -425,7 +612,7 @@ int plat_single_instance(char (*files)[PATHLEN], int n)
                 close(fd);
                 break;
             }
-            SDL_Delay(100);
+            sys_sleep_ms(100);
         }
         free(buf);
         return 1;
@@ -439,7 +626,7 @@ int plat_single_instance(char (*files)[PATHLEN], int n)
             memcpy(sa.sun_path, g_sock, strlen(g_sock) + 1);   /* length checked in sock_paths */
             unlink(g_sock);
             if (bind(g_srv, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(g_srv, 8) == 0) {
-                g_ipc_th = SDL_CreateThread(ipc_thread, "ipc", NULL);
+                g_ipc_th = sys_thread_create(ipc_thread, NULL);
             } else {
                 close(g_srv);
                 g_srv = -1;
@@ -453,7 +640,7 @@ void plat_ipc_stop(void)
 {
     if (g_ipc_th) {
         g_stop = 1;
-        SDL_WaitThread(g_ipc_th, NULL);
+        sys_thread_join(g_ipc_th);
         g_ipc_th = NULL;
     }
     if (g_srv >= 0) {
@@ -513,55 +700,111 @@ void plat_window_icon(Player *p, int music)
 {
     enum { N = 64 };
     uint32_t *px = (uint32_t *)calloc(N * N, 4);
-    SDL_Surface *s;
-    if (!px)
+    GLFWimage img;
+    int i;
+    if (!px || !p->win) {
+        free(px);
         return;
+    }
     ui_render_icon(music ? 1 : 0, N, px);
-    s = SDL_CreateSurfaceFrom(N, N, SDL_PIXELFORMAT_ARGB8888, px, N * 4);
-    if (s) {
-        SDL_SetWindowIcon(p->win, s);           /* copies the pixels */
-        SDL_DestroySurface(s);
+    /* ui_render_icon writes 0xAARRGGBB (BGRA bytes); GLFWimage expects RGBA bytes */
+    for (i = 0; i < N * N; i++) {
+        uint32_t c = px[i];
+        uint32_t a = (c >> 24) & 255;
+        uint32_t r = (c >> 16) & 255;
+        uint32_t g = (c >> 8) & 255;
+        uint32_t b = c & 255;
+        px[i] = (a << 24) | (b << 16) | (g << 8) | r;
     }
+    img.width = N;
+    img.height = N;
+    img.pixels = (unsigned char *)px;
+    glfwSetWindowIcon(p->win, 1, &img);
     free(px);
-}
-
-typedef struct { uint8_t *d; size_t n; } ClipPng;
-
-static const void *SDLCALL clip_cb(void *ud, const char *mime, size_t *size)
-{
-    ClipPng *c = (ClipPng *)ud;
-    if (!mime || strcmp(mime, "image/png") != 0) {
-        *size = 0;
-        return NULL;
-    }
-    *size = c->n;
-    return c->d;
-}
-
-static void SDLCALL clip_cleanup(void *ud)
-{
-    ClipPng *c = (ClipPng *)ud;
-    if (c) {
-        free(c->d);
-        free(c);
-    }
 }
 
 int plat_clip_image(Player *p, const uint8_t *bgra, int w, int h, int stride)
 {
-    static const char *mimes[] = { "image/png" };
-    ClipPng *c;
+    uint8_t *png = NULL;
+    size_t n = 0;
+    const char *cmd;
+    FILE *f;
+    int rc;
     (void)p;
-    c = (ClipPng *)calloc(1, sizeof *c);
-    if (!c)
-        return -2;
-    if (ff_png_from_bgra(bgra, w, h, stride, 0, &c->d, &c->n) != 0) {
-        free(c);
+    if (ff_png_from_bgra(bgra, w, h, stride, 0, &png, &n) != 0)
         return -3;
-    }
-    if (!SDL_SetClipboardData(clip_cb, clip_cleanup, c, mimes, 1)) {
-        clip_cleanup(c);
+    cmd = getenv("WAYLAND_DISPLAY")
+        ? "wl-copy -t image/png 2>/dev/null"
+        : "xclip -selection clipboard -t image/png 2>/dev/null";
+    f = popen(cmd, "w");
+    if (!f) {
+        free(png);
         return -4;
+    }
+    if (fwrite(png, 1, n, f) != n) {
+        pclose(f);
+        free(png);
+        return -4;
+    }
+    rc = pclose(f);
+    free(png);
+    return (rc == 0) ? 0 : -4;
+}
+
+int plat_open_dialog(Player *p, char (*out)[PATHLEN], int max_files)
+{
+    static const char *cmds[] = {
+        "zenity --file-selection --multiple --separator='\n' --title='Open Media' "
+        "--file-filter='Media files | *.mp4 *.m4v *.mkv *.webm *.avi *.mov *.flv *.wmv *.ts *.mts *.mpg *.mpeg *.3gp *.ogv *.m2ts *.vob *.mp3 *.flac *.wav *.m4a *.aac *.opus *.ogg *.wma' "
+        "--file-filter='All files | *' 2>/dev/null",
+        "kdialog --getopenfilename . --multiple --separate-output 2>/dev/null"
+    };
+    int c, count = 0;
+    (void)p;
+    for (c = 0; c < 2 && count == 0; c++) {
+        FILE *f = popen(cmds[c], "r");
+        char line[PATHLEN];
+        if (!f)
+            continue;
+        while (count < max_files && fgets(line, sizeof line, f)) {
+            size_t l = strlen(line);
+            while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
+                line[--l] = 0;
+            if (l > 0) {
+                snprintf(out[count], PATHLEN, "%s", line);
+                count++;
+            }
+        }
+        pclose(f);
+        if (count > 0)
+            break;
+    }
+    return count;
+}
+
+
+int plat_url_dialog(Player *p, char *out, int cap)
+{
+    static const char *cmds[] = {
+        "zenity --entry --title='Open Stream URL' --text='Enter media or stream URL:' 2>/dev/null",
+        "kdialog --inputbox 'Enter media or stream URL:' '' --title 'Open Stream URL' 2>/dev/null"
+    };
+    int c;
+    (void)p;
+    for (c = 0; c < 2; c++) {
+        FILE *f = popen(cmds[c], "r");
+        if (!f)
+            continue;
+        if (fgets(out, cap, f)) {
+            size_t l = strlen(out);
+            while (l > 0 && (out[l - 1] == '\n' || out[l - 1] == '\r'))
+                out[--l] = 0;
+            pclose(f);
+            if (l > 0)
+                return 1;
+        } else {
+            pclose(f);
+        }
     }
     return 0;
 }

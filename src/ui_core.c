@@ -1,6 +1,5 @@
-/* ui_core.c - window, input handling, hotkeys, menu, timer, playlist */
+/* ui_core.c - GLFW window, input handling, hotkeys, menu, timer, playlist */
 #include "player.h"
-#include <SDL3/SDL_main.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -24,7 +23,7 @@ static void pl_append(Player *p, const char *f)
     }
     if (!p->pl)
         return;
-    SDL_strlcpy(p->pl[p->pl_n], f, PATHLEN);
+    sys_strlcpy(p->pl[p->pl_n], f, PATHLEN);
     p->pl_n++;
 }
 
@@ -41,9 +40,9 @@ static void pl_insert(Player *p, int at, const char *f)
         return;                         /* out of memory */
     if (at < p->pl_n - 1) {
         char tmp[PATHLEN];
-        SDL_strlcpy(tmp, p->pl[p->pl_n - 1], PATHLEN);
+        sys_strlcpy(tmp, p->pl[p->pl_n - 1], PATHLEN);
         memmove(p->pl[at + 1], p->pl[at], (size_t)(p->pl_n - 1 - at) * PATHLEN);
-        SDL_strlcpy(p->pl[at], tmp, PATHLEN);
+        sys_strlcpy(p->pl[at], tmp, PATHLEN);
     }
 }
 
@@ -53,11 +52,12 @@ static void set_title(Player *p)
         const char *path = p->pl[p->pl_cur];
         const char *a = strrchr(path, '/'), *b = strrchr(path, '\\');
         const char *f = a > b ? a : b;
-        SDL_strlcpy(p->title, f ? f + 1 : path, sizeof p->title);
+        sys_strlcpy(p->title, f ? f + 1 : path, sizeof p->title);
     } else {
-        SDL_strlcpy(p->title, APP_TITLE, sizeof p->title);
+        sys_strlcpy(p->title, APP_TITLE, sizeof p->title);
     }
-    SDL_SetWindowTitle(p->win, p->title);
+    if (p->win)
+        glfwSetWindowTitle(p->win, p->title);
 }
 
 /* music icon for audio-only files, video icon otherwise (and by default) */
@@ -76,10 +76,10 @@ void ui_toast(Player *p, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    SDL_vsnprintf(p->toast, sizeof p->toast, fmt, ap);
+    vsnprintf(p->toast, sizeof p->toast, fmt, ap);
     va_end(ap);
-    p->toast_until = SDL_GetTicks() + 2200;
-    ui_invalidate(p, 2, 0);
+    p->toast_until = sys_ticks_ms() + 2200;
+    ui_invalidate(p, 0, 2);
 }
 
 static void toggle_pause(Player *p)
@@ -100,6 +100,37 @@ static void do_stop(Player *p)
 static void toggle_loop(Player *p)
 {
     p->loop_file = !p->loop_file;
+    ui_invalidate(p, 0, 2);
+}
+
+static void toggle_sub(Player *p)
+{
+    if (!p->playing || p->sub_n <= 0) {
+        ui_toast(p, "No embedded subtitles");
+        return;
+    }
+    ff_cycle_sub(p);
+    if (p->sub_cur >= 0)
+        ff_seek(p, ff_pos(p));
+    if (p->sub_cur < 0) {
+        ui_toast(p, "Subtitles: Off");
+    } else {
+        const SubTrack *t = &p->sub_tracks[p->sub_cur];
+        if (t->title[0] && t->lang[0])
+            ui_toast(p, "Subtitles: %s (%s)", t->title, t->lang);
+        else if (t->title[0])
+            ui_toast(p, "Subtitles: %s", t->title);
+        else if (t->lang[0])
+            ui_toast(p, "Subtitles: %s", t->lang);
+        else
+            ui_toast(p, "Subtitles: Track %d", p->sub_cur + 1);
+    }
+    p->ui_last_sub[0] = 0;
+    {
+        Rc cap, vid, bar;
+        ui_layout(p, &cap, &vid, &bar);
+        ui_invalidate_rect(p, &vid);
+    }
     ui_invalidate(p, 0, 2);
 }
 
@@ -154,7 +185,7 @@ static void step_frame(Player *p, int back)
  * the last position is rendered even when the mouse has stopped) */
 static void scrub_to_knob(Player *p)
 {
-    Uint64 now = SDL_GetTicks();
+    uint64_t now = sys_ticks_ms();
     if (p->seek_req || p->seek_pending)
         return;
     if (now - p->last_scrub < 8 || fabs(p->drag_pos - p->scrub_sent) < 0.004)
@@ -178,14 +209,53 @@ static void to_px(const Player *p, float fx, float fy, int *x, int *y)
     *y = (int)floorf(fy * p->density);
 }
 
-/* ---------------- fullscreen / window fitting ---------------- */
+/* ---------------- monitor / fullscreen / window fitting ---------------- */
+
+static GLFWmonitor *monitor_for_window(GLFWwindow *w)
+{
+    int n = 0, i;
+    int wx = 0, wy = 0, ww = 0, wh = 0;
+    GLFWmonitor **mons = glfwGetMonitors(&n);
+    GLFWmonitor *best = glfwGetPrimaryMonitor();
+    int best_area = -1;
+    if (!mons || n <= 0)
+        return best;
+    glfwGetWindowPos(w, &wx, &wy);
+    glfwGetWindowSize(w, &ww, &wh);
+    for (i = 0; i < n; i++) {
+        int mx, my, mw, mh;
+        const GLFWvidmode *vm = glfwGetVideoMode(mons[i]);
+        if (!vm) continue;
+        glfwGetMonitorPos(mons[i], &mx, &my);
+        mw = vm->width;
+        mh = vm->height;
+        int ox = (wx + ww < mx + mw ? wx + ww : mx + mw) - (wx > mx ? wx : mx);
+        int oy = (wy + wh < my + mh ? wy + wh : my + mh) - (wy > my ? wy : my);
+        if (ox > 0 && oy > 0 && ox * oy > best_area) {
+            best_area = ox * oy;
+            best = mons[i];
+        }
+    }
+    return best;
+}
 
 static void toggle_fullscreen(Player *p)
 {
     p->fullscreen = !p->fullscreen;
     p->bars_visible = 1;
-    p->last_input = SDL_GetTicks();
-    SDL_SetWindowFullscreen(p->win, p->fullscreen ? true : false);
+    p->last_input = sys_ticks_ms();
+    if (p->fullscreen) {
+        GLFWmonitor *mon = monitor_for_window(p->win);
+        const GLFWvidmode *vm = mon ? glfwGetVideoMode(mon) : NULL;
+        glfwGetWindowPos(p->win, &p->win_x, &p->win_y);
+        glfwGetWindowSize(p->win, &p->win_w, &p->win_h);
+        if (mon && vm)
+            glfwSetWindowMonitor(p->win, mon, 0, 0, vm->width, vm->height, vm->refreshRate);
+    } else {
+        int w = p->win_w > 0 ? p->win_w : 800;
+        int h = p->win_h > 0 ? p->win_h : 484;
+        glfwSetWindowMonitor(p->win, NULL, p->win_x, p->win_y, w, h, 0);
+    }
     ui_invalidate_all(p);
 }
 
@@ -193,32 +263,40 @@ static void toggle_maximize(Player *p)
 {
     if (p->fullscreen)
         return;
-    if (SDL_GetWindowFlags(p->win) & SDL_WINDOW_MAXIMIZED)
-        SDL_RestoreWindow(p->win);
+    if (glfwGetWindowAttrib(p->win, GLFW_MAXIMIZED))
+        glfwRestoreWindow(p->win);
     else
-        SDL_MaximizeWindow(p->win);
+        glfwMaximizeWindow(p->win);
 }
 
 static void set_min_size(Player *p)
 {
-    SDL_SetWindowMinimumSize(p->win,
+    glfwSetWindowSizeLimits(p->win,
         (int)(S_(L_MIN_W) / p->density + 0.5f),
-        (int)((ui_cap_h(p) + S_(120)) / p->density + 0.5f));
+        (int)((ui_cap_h(p) + S_(120)) / p->density + 0.5f),
+        GLFW_DONT_CARE, GLFW_DONT_CARE);
 }
 
 /* resize the window so the video fills it exactly (no black bars) */
 static void fit_window(Player *p)
 {
-    SDL_Window *h = p->win;
-    SDL_Rect wa;
+    GLFWwindow *h = p->win;
+    GLFWmonitor *mon;
+    int wax, way, waw, wah;
     float den = p->density;
-    if (p->fullscreen || (SDL_GetWindowFlags(h) & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) ||
+    if (p->fullscreen ||
+        glfwGetWindowAttrib(h, GLFW_MAXIMIZED) ||
+        glfwGetWindowAttrib(h, GLFW_ICONIFIED) ||
         p->vw <= 0 || p->vdar <= 0)
         return;
-    if (!SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(h), &wa))
+    mon = monitor_for_window(h);
+    if (!mon)
         return;
-    int ww = (int)(wa.w * den);
-    int wh = (int)(wa.h * den);
+    glfwGetMonitorWorkarea(mon, &wax, &way, &waw, &wah);
+    if (waw <= 0 || wah <= 0)
+        return;
+    int ww = (int)(waw * den);
+    int wh = (int)(wah * den);
     int cap = ui_cap_h(p);
     double dar = p->vdar;
     double vh = p->vh, vw = vh * dar;
@@ -245,16 +323,16 @@ static void fit_window(Player *p)
     int W = (int)(vw + 0.5), H = (int)(vh + 0.5) + cap;
     int pw = (int)(W / den + 0.5), ph = (int)(H / den + 0.5);
     int x, y, cw, ch;
-    SDL_GetWindowPosition(h, &x, &y);
-    SDL_GetWindowSize(h, &cw, &ch);
+    glfwGetWindowPos(h, &x, &y);
+    glfwGetWindowSize(h, &cw, &ch);
     x += cw / 2 - pw / 2;
     y += ch / 2 - ph / 2;
-    if (x + pw > wa.x + wa.w) x = wa.x + wa.w - pw;
-    if (y + ph > wa.y + wa.h) y = wa.y + wa.h - ph;
-    if (x < wa.x) x = wa.x;
-    if (y < wa.y) y = wa.y;
-    SDL_SetWindowSize(h, pw, ph);
-    SDL_SetWindowPosition(h, x, y);
+    if (x + pw > wax + waw) x = wax + waw - pw;
+    if (y + ph > way + wah) y = way + wah - ph;
+    if (x < wax) x = wax;
+    if (y < way) y = way;
+    glfwSetWindowSize(h, pw, ph);
+    glfwSetWindowPos(h, x, y);
 }
 
 /* ---------------- file opening ---------------- */
@@ -277,7 +355,7 @@ static void open_list(Player *p, char (*list)[PATHLEN], int n)
     if (n <= 0)
         return;
     if (n == 1 && p->pl_n > 0 && p->playing &&
-        SDL_strcasecmp(p->pl[p->pl_cur], list[0]) == 0) {
+        sys_strcasecmp(p->pl[p->pl_cur], list[0]) == 0) {
         ff_seek(p, 0);                  /* same file again: just restart it */
         ff_set_paused(p, 0);
         ui_invalidate(p, 1, 1);
@@ -304,53 +382,61 @@ static void open_packed(Player *p, const char *w)
     if (!list)
         return;
     for (q = w; *q && k < n; q += strlen(q) + 1)
-        SDL_strlcpy(list[k++], q, PATHLEN);
+        sys_strlcpy(list[k++], q, PATHLEN);
     open_list(p, list, k);
     free(list);
 }
 
 static void raise_window(Player *p)
 {
-    if (SDL_GetWindowFlags(p->win) & SDL_WINDOW_MINIMIZED)
-        SDL_RestoreWindow(p->win);
-    SDL_RaiseWindow(p->win);
+    if (glfwGetWindowAttrib(p->win, GLFW_ICONIFIED))
+        glfwRestoreWindow(p->win);
+    glfwFocusWindow(p->win);
 }
 
-static void SDLCALL dialog_cb(void *ud, const char *const *list, int filter)
+void ui_drain_ipc(Player *p)
 {
-    size_t tot = 1, pos = 0;
-    int i;
-    char *buf;
-    (void)ud;
-    (void)filter;
-    if (!list || !list[0])
+    char *buf = NULL;
+    if (!p->ipc_lock)
         return;
-    for (i = 0; list[i]; i++)
-        tot += strlen(list[i]) + 1;
-    buf = (char *)calloc(tot, 1);
-    if (!buf)
-        return;
-    for (i = 0; list[i]; i++) {
-        size_t l = strlen(list[i]);
-        memcpy(buf + pos, list[i], l);
-        pos += l + 1;
+    sys_mutex_lock(p->ipc_lock);
+    if (p->ipc_list) {
+        buf = p->ipc_list;
+        p->ipc_list = NULL;
+        p->ipc_len = 0;
     }
-    plat_post_open(buf, tot);
-    free(buf);
+    sys_mutex_unlock(p->ipc_lock);
+    if (buf) {
+        raise_window(p);
+        open_packed(p, buf);
+        free(buf);
+    }
 }
-
-#define EXT_VIDEO "mp4;m4v;mkv;webm;avi;mov;flv;wmv;ts;mts;mpg;mpeg;3gp;ogv;m2ts;vob"
-#define EXT_AUDIO "mp3;flac;wav;m4a;aac;opus;ogg;wma"
 
 static void open_dialog(Player *p)
 {
-    static const SDL_DialogFileFilter flt[] = {
-        { "Media files", EXT_VIDEO ";" EXT_AUDIO },
-        { "Video", EXT_VIDEO },
-        { "Audio", EXT_AUDIO },
-        { "All files", "*" },
-    };
-    SDL_ShowOpenFileDialog(dialog_cb, NULL, p->win, flt, 4, NULL, true);
+    char (*list)[PATHLEN] = (char (*)[PATHLEN])calloc(64, PATHLEN);
+    int n;
+    if (!list)
+        return;
+    n = plat_open_dialog(p, list, 64);
+    if (n > 0) {
+        raise_window(p);
+        open_list(p, list, n);
+    }
+    free(list);
+}
+
+static void open_url_dialog(Player *p)
+{
+    char url[PATHLEN];
+    url[0] = 0;
+    if (plat_url_dialog(p, url, PATHLEN) && url[0]) {
+        char list[1][PATHLEN];
+        sys_strlcpy(list[0], url, PATHLEN);
+        raise_window(p);
+        open_list(p, list, 1);
+    }
 }
 
 /* previous / next entry of the played-files list; no wrap-around */
@@ -370,8 +456,8 @@ static void go_next(Player *p, int dir)
 
 /* ---------------- menu ---------------- */
 
-enum { M_COPY = 1, M_SAVE, M_PLAY, M_FFW, M_FBW, M_LOOP, M_MUTE, M_FULL,
-       M_OPEN, M_PREV, M_NEXT, M_EXIT, M_CTRL };
+enum { M_COPY = 1, M_SAVE, M_PLAY, M_FFW, M_FBW, M_SUB, M_LOOP, M_MUTE, M_FULL,
+       M_OPEN, M_OPEN_URL, M_PREV, M_NEXT, M_EXIT, M_CTRL };
 
 static void do_menu(Player *p, int id)
 {
@@ -381,10 +467,12 @@ static void do_menu(Player *p, int id)
     case M_PLAY:  toggle_pause(p); break;
     case M_FFW:   step_frame(p, 0); break;
     case M_FBW:   step_frame(p, 1); break;
+    case M_SUB:   toggle_sub(p); break;
     case M_LOOP:  toggle_loop(p); break;
     case M_MUTE:  toggle_mute(p); break;
     case M_FULL:  toggle_fullscreen(p); break;
     case M_OPEN:  open_dialog(p); break;
+    case M_OPEN_URL: open_url_dialog(p); break;
     case M_PREV:  go_next(p, -1); break;
     case M_NEXT:  go_next(p, 1); break;
     case M_CTRL:  p->ctl_hidden = !p->ctl_hidden; ui_invalidate_all(p); break;
@@ -410,9 +498,9 @@ static void mi_add(Player *p, int id, const char *text, int flags)
         if (l >= sizeof m->label)
             l = sizeof m->label - 1;
         memcpy(m->label, text, l);
-        SDL_strlcpy(m->accel, tab + 1, sizeof m->accel);
+        sys_strlcpy(m->accel, tab + 1, sizeof m->accel);
     } else {
-        SDL_strlcpy(m->label, text, sizeof m->label);
+        sys_strlcpy(m->label, text, sizeof m->label);
     }
 }
 
@@ -424,7 +512,7 @@ static void menu_close(Player *p)
         return;
     p->menu_open = 0;
     ui_invalidate_rect(p, &p->menu_rc);
-    p->last_input = SDL_GetTicks();
+    p->last_input = sys_ticks_ms();
 }
 
 static void show_menu(Player *p, int x, int y, int context)
@@ -441,18 +529,22 @@ static void show_menu(Player *p, int x, int y, int context)
         mi_add(p, M_FFW, "Frame forward\t.", pg);
         mi_add(p, M_FBW, "Frame back\t,", pg);
         mi_sep(p);
+        mi_add(p, M_SUB, "Subtitles\tC",
+               (p->sub_n > 0 ? 0 : MI_DISABLED) | (p->sub_cur >= 0 ? MI_CHECKED : 0));
         mi_add(p, M_LOOP, "Loop this file", p->loop_file ? MI_CHECKED : 0);
         mi_add(p, M_MUTE, "Mute\tM", p->muted ? MI_CHECKED : 0);
         mi_add(p, M_FULL, "Fullscreen\tF", p->fullscreen ? MI_CHECKED : 0);
         mi_add(p, M_CTRL, "Show controls", p->ctl_hidden ? 0 : MI_CHECKED);
         mi_sep(p);
         mi_add(p, M_OPEN, "Open file...\tO", 0);
+        mi_add(p, M_OPEN_URL, "Open URL...\tCtrl+U", 0);
         mi_add(p, M_PREV, "Previous file", can_go(p, -1) ? 0 : MI_DISABLED);
         mi_add(p, M_NEXT, "Next file", can_go(p, 1) ? 0 : MI_DISABLED);
         mi_sep(p);
         mi_add(p, M_EXIT, "Exit", 0);
     } else {
         mi_add(p, M_OPEN, "Open file...\tO", 0);
+        mi_add(p, M_OPEN_URL, "Open URL...\tCtrl+U", 0);
         mi_sep(p);
         mi_add(p, M_SAVE, "Save frame to Pictures", fg);
         mi_add(p, M_COPY, "Copy video frame", fg);
@@ -499,12 +591,10 @@ static void menu_move(Player *p, int dir)
 
 /* ---------------- timer ---------------- */
 
-static int g_ss_inhibit;
-
 static void on_timer(Player *p)
 {
     int rep = ff_tick(p);
-    Uint64 now = SDL_GetTicks();
+    uint64_t now = sys_ticks_ms();
 
     if (p->dragging == 1)
         scrub_to_knob(p);
@@ -549,7 +639,7 @@ static void on_timer(Player *p)
         }
         int q = (int)(cur * 15.0);              /* keeps the seekbar smooth */
         if (strcmp(tt, p->time_txt) != 0 || q != p->ui_last_q) {
-            SDL_strlcpy(p->time_txt, tt, sizeof p->time_txt);
+            sys_strlcpy(p->time_txt, tt, sizeof p->time_txt);
             p->ui_last_q = q;
             ui_invalidate(p, 0, 2);
         }
@@ -560,9 +650,44 @@ static void on_timer(Player *p)
         ui_invalidate(p, 0, 2);
     }
 
+    if (p->rmb_down && glfwGetMouseButton(p->win, GLFW_MOUSE_BUTTON_RIGHT) != GLFW_PRESS) {
+        p->rmb_down = 0;
+        p->rmb_sped_up = 0;
+        p->speed_target = 1.0;
+    }
+    if (p->rmb_down && !p->rmb_sped_up && p->playing && !p->paused &&
+        now - p->rmb_down_t >= 180) {
+        p->rmb_sped_up = 1;
+        p->speed_target = 2.0;
+    }
+    if (!p->playing || p->paused) {
+        p->speed_target = 1.0;
+        if (p->speed != 1.0)
+            ff_set_speed(p, 1.0);
+    } else if (fabs(p->speed - p->speed_target) > 1e-4) {
+        double dt = p->speed_t ? (double)(now - p->speed_t) / 1000.0 : 0.016;
+        if (dt > 0.1) dt = 0.1;
+        double rate = (p->speed_target > p->speed) ? (1.0 / 0.35) : (1.0 / 0.30);
+        double cur = p->speed;
+        if (p->speed_target > cur) {
+            cur += rate * dt;
+            if (cur > p->speed_target) cur = p->speed_target;
+        } else {
+            cur -= rate * dt;
+            if (cur < p->speed_target) cur = p->speed_target;
+        }
+        ff_set_speed(p, cur);
+        ui_toast(p, "%.1fx", cur);
+        p->toast_until = now + 250;
+    } else if (p->rmb_sped_up && p->speed > 1.05) {
+        ui_toast(p, "%.1fx", p->speed);
+        p->toast_until = now + 250;
+    }
+    p->speed_t = now;
+
     if (p->toast[0] && now > p->toast_until) {
         p->toast[0] = 0;
-        ui_invalidate(p, 2, 0);
+        ui_invalidate(p, 0, 2);
     }
 
     if (p->fullscreen && p->bars_visible && !p->menu_open && !p->dragging &&
@@ -572,73 +697,85 @@ static void on_timer(Player *p)
         ui_invalidate(p, 1, 1);
     }
 
-    {   /* no cursor over a fullscreen picture; no screensaver while playing */
+    {   /* no cursor over a fullscreen picture */
         int hide = p->fullscreen && !p->bars_visible && !p->menu_open;
-        int ss = p->playing && !p->paused && p->vs >= 0;
         if (hide != p->cursor_hidden) {
-            if (hide)
-                SDL_HideCursor();
-            else
-                SDL_ShowCursor();
+            glfwSetInputMode(p->win, GLFW_CURSOR, hide ? GLFW_CURSOR_HIDDEN : GLFW_CURSOR_NORMAL);
             p->cursor_hidden = hide;
         }
-        if (ss != g_ss_inhibit) {
-            if (ss)
-                SDL_DisableScreenSaver();
-            else
-                SDL_EnableScreenSaver();
-            g_ss_inhibit = ss;
+    }
+
+    if (p->playing && p->sub_cur >= 0) {
+        char sub[1024];
+        ff_get_sub(p, sub, sizeof sub);
+        if (strcmp(sub, p->ui_last_sub) != 0) {
+            sys_strlcpy(p->ui_last_sub, sub, sizeof p->ui_last_sub);
+            Rc cap, vid, bar;
+            ui_layout(p, &cap, &vid, &bar);
+            ui_invalidate_rect(p, &vid);
         }
+    } else if (p->ui_last_sub[0]) {
+        p->ui_last_sub[0] = 0;
+        Rc cap, vid, bar;
+        ui_layout(p, &cap, &vid, &bar);
+        ui_invalidate_rect(p, &vid);
     }
 
     if (rep)
         ui_invalidate(p, 1, 0);
 }
 
-/* ---------------- window hit test (drag / resize of the borderless window) ---------------- */
+/* ---------------- borderless window drag & edge resize ---------------- */
 
-static SDL_HitTestResult SDLCALL hit_test(SDL_Window *w, const SDL_Point *a, void *d)
+static int g_drag_ox, g_drag_oy;
+static int g_res_edge;
+static int g_res_wx, g_res_wy, g_res_ww, g_res_wh;
+static double g_res_sx, g_res_sy;
+static GLFWcursor *g_cur_h, *g_cur_v, *g_cur_nwse, *g_cur_nesw;
+static uint64_t g_last_click_t;
+static int g_last_click_x, g_last_click_y, g_last_click_btn = -1;
+
+static int edge_hit(const Player *p, int x, int y)
 {
-    Player *p = &g_player;
-    int x = (int)(a->x * p->density), y = (int)(a->y * p->density);
-    int W, H, e, c, hit;
-    (void)d;
-    if (p->fullscreen)
-        return SDL_HITTEST_NORMAL;
-    SDL_GetWindowSizeInPixels(w, &W, &H);
-    if (!(SDL_GetWindowFlags(w) & SDL_WINDOW_MAXIMIZED)) {
-        e = S_(L_EDGE);
-        c = e * 3;
-        if (y < e)
-            return x < c ? SDL_HITTEST_RESIZE_TOPLEFT :
-                   x >= W - c ? SDL_HITTEST_RESIZE_TOPRIGHT : SDL_HITTEST_RESIZE_TOP;
-        if (y >= H - e)
-            return x < c ? SDL_HITTEST_RESIZE_BOTTOMLEFT :
-                   x >= W - c ? SDL_HITTEST_RESIZE_BOTTOMRIGHT : SDL_HITTEST_RESIZE_BOTTOM;
-        if (x < e)
-            return y < c ? SDL_HITTEST_RESIZE_TOPLEFT :
-                   y >= H - c ? SDL_HITTEST_RESIZE_BOTTOMLEFT : SDL_HITTEST_RESIZE_LEFT;
-        if (x >= W - e)
-            return y < c ? SDL_HITTEST_RESIZE_TOPRIGHT :
-                   y >= H - c ? SDL_HITTEST_RESIZE_BOTTOMRIGHT : SDL_HITTEST_RESIZE_RIGHT;
-    }
-    if (y < ui_cap_h(p) && !p->menu_open) {
-        hit = ui_hit(p, x, y);
-        return hit == HT_NONE ? SDL_HITTEST_DRAGGABLE : SDL_HITTEST_NORMAL;
-    }
-    return SDL_HITTEST_NORMAL;
+    int W, H, e, mask = 0;
+    if (p->fullscreen || glfwGetWindowAttrib(p->win, GLFW_MAXIMIZED))
+        return 0;
+    glfwGetFramebufferSize(p->win, &W, &H);
+    e = S_(L_EDGE);
+    if (x < e) mask |= 1;
+    else if (x >= W - e) mask |= 2;
+    if (y < e) mask |= 4;
+    else if (y >= H - e) mask |= 8;
+    return mask;
+}
+
+static void update_resize_cursor(Player *p, int mask)
+{
+    GLFWcursor *cur = NULL;
+    if (mask == (1 | 4) || mask == (2 | 8))
+        cur = g_cur_nwse;
+    else if (mask == (2 | 4) || mask == (1 | 8))
+        cur = g_cur_nesw;
+    else if (mask & (1 | 2))
+        cur = g_cur_h;
+    else if (mask & (4 | 8))
+        cur = g_cur_v;
+    glfwSetCursor(p->win, cur);
 }
 
 /* ---------------- events ---------------- */
 
 static void update_scale(Player *p)
 {
-    int i;
-    float sc = SDL_GetWindowDisplayScale(p->win);
-    p->density = SDL_GetWindowPixelDensity(p->win);
+    int i, fb_w = 0, fb_h = 0, win_w = 0, win_h = 0;
+    float xs = 1.0f, ys = 1.0f;
+    glfwGetWindowContentScale(p->win, &xs, &ys);
+    glfwGetFramebufferSize(p->win, &fb_w, &fb_h);
+    glfwGetWindowSize(p->win, &win_w, &win_h);
+    p->density = (win_w > 0 && fb_w > 0) ? (float)fb_w / (float)win_w : (xs > 0.5f ? xs : 1.0f);
     if (p->density < 0.5f)
         p->density = 1.0f;
-    p->dpi = (int)(96.0f * (sc > 0.5f ? sc : 1.0f) + 0.5f);
+    p->dpi = (int)(96.0f * (xs > 0.5f ? xs : 1.0f) + 0.5f);
     if (p->dpi < 96)
         p->dpi = 96;
     ui_init_fonts(p);
@@ -658,8 +795,44 @@ static void end_drag(Player *p)
     p->dragging = 0;
 }
 
-static void on_motion(Player *p, int x, int y)
+static void on_motion(Player *p, int x, int y, double wx_f, double wy_f)
 {
+    if (p->dragging == 3) {
+        int wx, wy;
+        glfwGetWindowPos(p->win, &wx, &wy);
+        glfwSetWindowPos(p->win, wx + (int)floor(wx_f) - g_drag_ox,
+                                 wy + (int)floor(wy_f) - g_drag_oy);
+        return;
+    }
+    if (p->dragging == 4) {
+        int wx, wy;
+        glfwGetWindowPos(p->win, &wx, &wy);
+        double sx = wx + wx_f, sy = wy + wy_f;
+        int dx = (int)floor(sx - g_res_sx);
+        int dy = (int)floor(sy - g_res_sy);
+        int nx = g_res_wx, ny = g_res_wy, nw = g_res_ww, nh = g_res_wh;
+        int minw = (int)(S_(L_MIN_W) / p->density + 0.5f);
+        int minh = (int)((ui_cap_h(p) + S_(120)) / p->density + 0.5f);
+        if (g_res_edge & 1) {
+            nw = g_res_ww - dx;
+            if (nw < minw) { dx = g_res_ww - minw; nw = minw; }
+            nx = g_res_wx + dx;
+        } else if (g_res_edge & 2) {
+            nw = g_res_ww + dx;
+            if (nw < minw) nw = minw;
+        }
+        if (g_res_edge & 4) {
+            nh = g_res_wh - dy;
+            if (nh < minh) { dy = g_res_wh - minh; nh = minh; }
+            ny = g_res_wy + dy;
+        } else if (g_res_edge & 8) {
+            nh = g_res_wh + dy;
+            if (nh < minh) nh = minh;
+        }
+        glfwSetWindowPos(p->win, nx, ny);
+        glfwSetWindowSize(p->win, nw, nh);
+        return;
+    }
     if (p->menu_open) {
         int s = ui_menu_hit(p, x, y);
         if (s != p->menu_sel) {
@@ -672,20 +845,21 @@ static void on_motion(Player *p, int x, int y)
         return;                         /* not a real move (e.g. relayout) */
     p->last_mx = x;
     p->last_my = y;
-    p->last_input = SDL_GetTicks();
+    p->last_input = sys_ticks_ms();
     if (p->fullscreen && !p->bars_visible) {
         p->bars_visible = 1;
         ui_invalidate(p, 1, 1);
     }
     if (p->dragging == 1 && p->dur > 0) {
         p->drag_pos = ui_seek_frac(p, x) * p->dur;
-        /* live scrubbing: follow the knob, one seek at a time */
         scrub_to_knob(p);
         ui_invalidate(p, 0, 2);
     } else if (p->dragging == 2) {
         set_volume(p, ui_vol_frac(p, y));
     } else {
+        int em = edge_hit(p, x, y);
         int h = ui_hit(p, x, y);
+        update_resize_cursor(p, em);
         if (h != p->hover) {
             p->hover = h;
             ui_invalidate(p, 0, 1);
@@ -693,19 +867,53 @@ static void on_motion(Player *p, int x, int y)
     }
 }
 
-static void on_button_down(Player *p, const SDL_MouseButtonEvent *b)
+static void on_button_down(Player *p, int button, int x, int y, double wx_f, double wy_f, int clicks)
 {
-    int x, y, hit;
-    to_px(p, b->x, b->y, &x, &y);
-    p->last_input = SDL_GetTicks();
+    p->last_input = sys_ticks_ms();
     if (p->menu_open) {
         if (ui_menu_hit(p, x, y) < 0)
             menu_close(p);              /* click outside: just close */
         return;
     }
-    if (b->button != SDL_BUTTON_LEFT)
+    if (button == GLFW_MOUSE_BUTTON_RIGHT) {
+        if (ui_hit(p, x, y) == HT_VIDEO) {
+            p->rmb_down = 1;
+            p->rmb_sped_up = 0;
+            p->rmb_down_t = sys_ticks_ms();
+            p->rmb_x = x;
+            p->rmb_y = y;
+        }
         return;
-    hit = ui_hit(p, x, y);
+    }
+    if (button != GLFW_MOUSE_BUTTON_LEFT)
+        return;
+
+    int em = edge_hit(p, x, y);
+    if (em) {
+        int wx, wy;
+        p->dragging = 4;
+        g_res_edge = em;
+        glfwGetWindowPos(p->win, &wx, &wy);
+        glfwGetWindowSize(p->win, &g_res_ww, &g_res_wh);
+        g_res_wx = wx;
+        g_res_wy = wy;
+        g_res_sx = wx + wx_f;
+        g_res_sy = wy + wy_f;
+        return;
+    }
+
+    int hit = ui_hit(p, x, y);
+    if (!p->fullscreen && y < ui_cap_h(p) && hit == HT_NONE) {
+        if (clicks >= 2) {
+            toggle_maximize(p);
+        } else if (!glfwGetWindowAttrib(p->win, GLFW_MAXIMIZED)) {
+            p->dragging = 3;
+            g_drag_ox = (int)floor(wx_f);
+            g_drag_oy = (int)floor(wy_f);
+        }
+        return;
+    }
+
     switch (hit) {
     case HT_SEEK:
         if (p->playing && p->dur > 0) {
@@ -726,7 +934,7 @@ static void on_button_down(Player *p, const SDL_MouseButtonEvent *b)
         toggle_mute(p);
         break;
     case HT_VIDEO:
-        if (b->clicks >= 2)
+        if (clicks >= 2)
             toggle_fullscreen(p);
         break;
     default:
@@ -738,22 +946,25 @@ static void on_button_down(Player *p, const SDL_MouseButtonEvent *b)
     }
 }
 
-static void on_button_up(Player *p, const SDL_MouseButtonEvent *b)
+static void on_button_up(Player *p, int button, int x, int y)
 {
-    int x, y, hit;
-    to_px(p, b->x, b->y, &x, &y);
-    p->last_input = SDL_GetTicks();
+    int hit;
+    p->last_input = sys_ticks_ms();
     if (p->menu_open) {
-        if (b->button == SDL_BUTTON_LEFT)
+        if (button == GLFW_MOUSE_BUTTON_LEFT)
             menu_activate(p, ui_menu_hit(p, x, y));
         return;
     }
-    if (b->button == SDL_BUTTON_RIGHT) {
-        if (ui_hit(p, x, y) == HT_VIDEO)
+    if (button == GLFW_MOUSE_BUTTON_RIGHT) {
+        int was_sped = p->rmb_sped_up;
+        p->rmb_down = 0;
+        p->rmb_sped_up = 0;
+        p->speed_target = 1.0;
+        if (!was_sped && ui_hit(p, x, y) == HT_VIDEO)
             show_menu(p, x, y, 1);
         return;
     }
-    if (b->button != SDL_BUTTON_LEFT)
+    if (button != GLFW_MOUSE_BUTTON_LEFT)
         return;
     hit = ui_hit(p, x, y);
     if (p->dragging) {
@@ -771,9 +982,10 @@ static void on_button_up(Player *p, const SDL_MouseButtonEvent *b)
         case HT_BAR_PLAY: toggle_pause(p); break;
         case HT_BAR_STOP: do_stop(p); break;
         case HT_BAR_NEXT: go_next(p, 1); break;
+        case HT_CC:       toggle_sub(p); break;
         case HT_LOOP:     toggle_loop(p); break;
         case HT_CAP_FULL: toggle_fullscreen(p); break;
-        case HT_CAP_MIN:  SDL_MinimizeWindow(p->win); break;
+        case HT_CAP_MIN:  glfwIconifyWindow(p->win); break;
         case HT_CAP_MAX:  toggle_maximize(p); break;
         case HT_CAP_CLOSE: p->want_quit = 1; break;
         case HT_CAP_MENU: {
@@ -795,37 +1007,39 @@ static void on_wheel(Player *p, float dy)
     if (dy == 0.0f || p->menu_open)
         return;
     set_volume(p, p->volume + (dy > 0 ? 0.05 : -0.05));
-    p->last_input = SDL_GetTicks();
+    p->last_input = sys_ticks_ms();
     if (p->fullscreen && !p->bars_visible) {
         p->bars_visible = 1;                /* reveal the bar with the popup */
         bar_shown = 1;
         ui_invalidate(p, 0, 1);
     }
     if (bar_shown) {                        /* volume popup, 0.5 s after the last tick */
-        p->vol_show_until = SDL_GetTicks() + 500;
+        p->vol_show_until = sys_ticks_ms() + 500;
         ui_invalidate(p, 0, 2);
     } else {                                /* controls hidden: small toast instead */
         ui_toast(p, "Volume %d%%", (int)(p->volume * 100.0 + 0.5));
-        p->toast_until = SDL_GetTicks() + 700;
+        p->toast_until = sys_ticks_ms() + 700;
     }
 }
 
-static void on_key(Player *p, const SDL_KeyboardEvent *k)
+static void on_key(Player *p, int key, int action, int mods)
 {
-    int fresh = !k->repeat;
-    int ctrl = (k->mod & SDL_KMOD_CTRL) != 0;
-    int plain = !(k->mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI | SDL_KMOD_SHIFT));
-    SDL_Keycode key = k->key;
+    int fresh = (action == GLFW_PRESS);
+    int ctrl = (mods & GLFW_MOD_CONTROL) != 0;
+    int plain = !(mods & (GLFW_MOD_CONTROL | GLFW_MOD_ALT | GLFW_MOD_SUPER | GLFW_MOD_SHIFT));
 
-    p->last_input = SDL_GetTicks();
+    if (action != GLFW_PRESS && action != GLFW_REPEAT)
+        return;
+
+    p->last_input = sys_ticks_ms();
     if (p->menu_open) {
-        if (key == SDLK_ESCAPE)
+        if (key == GLFW_KEY_ESCAPE)
             menu_close(p);
-        else if (key == SDLK_DOWN)
+        else if (key == GLFW_KEY_DOWN)
             menu_move(p, 1);
-        else if (key == SDLK_UP)
+        else if (key == GLFW_KEY_UP)
             menu_move(p, -1);
-        else if ((key == SDLK_RETURN || key == SDLK_KP_ENTER) && fresh)
+        else if ((key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER) && fresh)
             menu_activate(p, p->menu_sel);
         return;
     }
@@ -834,141 +1048,130 @@ static void on_key(Player *p, const SDL_KeyboardEvent *k)
         ui_invalidate(p, 1, 1);
     }
     switch (key) {
-    case SDLK_SPACE:
-    case SDLK_K:
+    case GLFW_KEY_SPACE:
+    case GLFW_KEY_K:
         if (fresh)
             toggle_pause(p);
         break;
-    case SDLK_LEFT:  seek_rel(p, -5);  break;
-    case SDLK_RIGHT: seek_rel(p, 5);   break;
-    case SDLK_J:     seek_rel(p, -10); break;
-    case SDLK_L:     seek_rel(p, 10);  break;
-    case SDLK_UP:    set_volume(p, p->volume + 0.05); break;
-    case SDLK_DOWN:  set_volume(p, p->volume - 0.05); break;
-    case SDLK_M:     if (fresh) toggle_mute(p); break;
-    case SDLK_F:
-    case SDLK_F11:   if (fresh) toggle_fullscreen(p); break;
-    case SDLK_S:     if (p->playing && !ctrl && fresh) do_save(p); break;
-    case SDLK_O:     if (fresh) open_dialog(p); break;
-    case SDLK_HOME:  ff_seek(p, 0); break;
-    case SDLK_END:   ff_seek(p, p->dur - 0.05); break;
-    case SDLK_ESCAPE:
+    case GLFW_KEY_LEFT:  seek_rel(p, -5);  break;
+    case GLFW_KEY_RIGHT: seek_rel(p, 5);   break;
+    case GLFW_KEY_J:     seek_rel(p, -10); break;
+    case GLFW_KEY_L:     seek_rel(p, 10);  break;
+    case GLFW_KEY_UP:    set_volume(p, p->volume + 0.05); break;
+    case GLFW_KEY_DOWN:  set_volume(p, p->volume - 0.05); break;
+    case GLFW_KEY_M:     if (fresh) toggle_mute(p); break;
+    case GLFW_KEY_F:
+    case GLFW_KEY_F11:   if (fresh) toggle_fullscreen(p); break;
+    case GLFW_KEY_S:     if (p->playing && !ctrl && fresh) do_save(p); break;
+    case GLFW_KEY_O:     if (fresh) open_dialog(p); break;
+    case GLFW_KEY_U:     if (ctrl && fresh) open_url_dialog(p); break;
+    case GLFW_KEY_HOME:  ff_seek(p, 0); break;
+    case GLFW_KEY_END:   ff_seek(p, p->dur - 0.05); break;
+    case GLFW_KEY_ESCAPE:
         if (p->fullscreen)
             toggle_fullscreen(p);
         break;
-    case SDLK_C:
+    case GLFW_KEY_C:
         if (ctrl && p->playing && fresh)
             do_copy(p);
+        else if (plain && p->playing && fresh)
+            toggle_sub(p);
         break;
-    case SDLK_COMMA:
-    case SDLK_PERIOD:
-        /* frame stepping; auto-repeat steps again, like holding the key */
+    case GLFW_KEY_COMMA:
+    case GLFW_KEY_PERIOD:
         if (plain && p->playing)
-            step_frame(p, key == SDLK_COMMA);
+            step_frame(p, key == GLFW_KEY_COMMA);
         break;
     default:
-        if (key >= SDLK_0 && key <= SDLK_9 && p->dur > 0)
-            ff_seek(p, p->dur * (double)(key - SDLK_0) / 10.0);
+        if (key >= GLFW_KEY_0 && key <= GLFW_KEY_9 && p->dur > 0)
+            ff_seek(p, p->dur * (double)(key - GLFW_KEY_0) / 10.0);
         break;
     }
 }
 
-static char (*g_drop)[PATHLEN];
-static int g_drop_n, g_drop_cap;
+/* ---------------- GLFW callbacks ---------------- */
 
-static void handle_event(Player *p, SDL_Event *e)
-{
-    int x, y;
-    switch (e->type) {
-    case SDL_EVENT_QUIT:
-    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-        p->want_quit = 1;
-        break;
-
-    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
-        p->density = SDL_GetWindowPixelDensity(p->win);
-        ui_invalidate_all(p);
-        break;
-    case SDL_EVENT_WINDOW_SHOWN:
-    case SDL_EVENT_WINDOW_EXPOSED:
-    case SDL_EVENT_WINDOW_MAXIMIZED:
-    case SDL_EVENT_WINDOW_RESTORED:
-        ui_invalidate_all(p);
-        break;
-    case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
-    case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
-        p->fullscreen = (e->type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN);
-        p->bars_visible = 1;
-        p->last_input = SDL_GetTicks();
-        ui_invalidate_all(p);
-        break;
-    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
-        update_scale(p);
-        break;
-    case SDL_EVENT_WINDOW_FOCUS_LOST:
-        end_drag(p);
-        break;
-    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
-        p->last_mx = p->last_my = -1;
-        if (p->hover) {
-            p->hover = HT_NONE;
-            p->hover_down = HT_NONE;
-            ui_invalidate(p, 0, 1);
+static void cb_close(GLFWwindow *w) { (void)w; g_player.want_quit = 1; }
+static void cb_fb_size(GLFWwindow *w, int width, int height) {
+    (void)w; (void)width; (void)height;
+    ui_invalidate_all(&g_player);
+}
+static void cb_scale(GLFWwindow *w, float xs, float ys) {
+    (void)w; (void)xs; (void)ys;
+    update_scale(&g_player);
+}
+static void cb_refresh(GLFWwindow *w) {
+    (void)w;
+    ui_invalidate_all(&g_player);
+    ui_paint(&g_player);
+}
+static void cb_focus(GLFWwindow *w, int focused) {
+    (void)w;
+    if (!focused)
+        end_drag(&g_player);
+}
+static void cb_cursor_enter(GLFWwindow *w, int entered) {
+    (void)w;
+    if (!entered) {
+        g_player.last_mx = g_player.last_my = -1;
+        if (g_player.hover) {
+            g_player.hover = HT_NONE;
+            g_player.hover_down = HT_NONE;
+            ui_invalidate(&g_player, 0, 1);
         }
-        break;
-
-    case SDL_EVENT_MOUSE_MOTION:
-        to_px(p, e->motion.x, e->motion.y, &x, &y);
-        on_motion(p, x, y);
-        break;
-    case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        on_button_down(p, &e->button);
-        break;
-    case SDL_EVENT_MOUSE_BUTTON_UP:
-        on_button_up(p, &e->button);
-        break;
-    case SDL_EVENT_MOUSE_WHEEL:
-        on_wheel(p, e->wheel.y);
-        break;
-    case SDL_EVENT_KEY_DOWN:
-        on_key(p, &e->key);
-        break;
-
-    case SDL_EVENT_DROP_BEGIN:
-        g_drop_n = 0;
-        break;
-    case SDL_EVENT_DROP_FILE:
-        if (e->drop.data) {
-            if (g_drop_n == g_drop_cap) {
-                int nc = g_drop_cap ? g_drop_cap * 2 : 8;
-                char (*nl)[PATHLEN] = (char (*)[PATHLEN])realloc(g_drop, (size_t)nc * PATHLEN);
-                if (!nl)
-                    break;
-                g_drop = nl;
-                g_drop_cap = nc;
-            }
-            SDL_strlcpy(g_drop[g_drop_n++], e->drop.data, PATHLEN);
-        }
-        break;
-    case SDL_EVENT_DROP_COMPLETE:
-        p->last_input = SDL_GetTicks();
-        if (g_drop_n > 0) {                 /* play right away, keep the history */
-            raise_window(p);
-            open_list(p, g_drop, g_drop_n);
-        }
-        g_drop_n = 0;
-        break;
-
-    case SDL_EVENT_USER:
-        if (e->user.code == UEV_OPEN && e->user.data1) {    /* second launch / dialog */
-            raise_window(p);
-            open_packed(p, (const char *)e->user.data1);
-            free(e->user.data1);
-        }
-        break;
-    default:
-        break;
     }
+}
+static void cb_cursor_pos(GLFWwindow *w, double xpos, double ypos) {
+    int x, y;
+    (void)w;
+    to_px(&g_player, (float)xpos, (float)ypos, &x, &y);
+    on_motion(&g_player, x, y, xpos, ypos);
+}
+static void cb_mouse_button(GLFWwindow *w, int button, int action, int mods) {
+    double xpos = 0, ypos = 0;
+    int x, y;
+    (void)mods;
+    glfwGetCursorPos(w, &xpos, &ypos);
+    to_px(&g_player, (float)xpos, (float)ypos, &x, &y);
+    if (action == GLFW_PRESS) {
+        uint64_t now = sys_ticks_ms();
+        int clicks = 1;
+        if (button == g_last_click_btn && now - g_last_click_t < 400 &&
+            abs(x - g_last_click_x) <= S_(6) && abs(y - g_last_click_y) <= S_(6))
+            clicks = 2;
+        g_last_click_btn = button;
+        g_last_click_t = now;
+        g_last_click_x = x;
+        g_last_click_y = y;
+        on_button_down(&g_player, button, x, y, xpos, ypos, clicks);
+    } else if (action == GLFW_RELEASE) {
+        on_button_up(&g_player, button, x, y);
+    }
+}
+static void cb_scroll(GLFWwindow *w, double xoff, double yoff) {
+    (void)w; (void)xoff;
+    on_wheel(&g_player, (float)yoff);
+}
+static void cb_key(GLFWwindow *w, int key, int scancode, int action, int mods) {
+    (void)w; (void)scancode;
+    on_key(&g_player, key, action, mods);
+}
+static void cb_drop(GLFWwindow *w, int count, const char **paths) {
+    Player *p = &g_player;
+    char (*list)[PATHLEN];
+    int i;
+    (void)w;
+    if (count <= 0 || !paths)
+        return;
+    list = (char (*)[PATHLEN])calloc((size_t)count, PATHLEN);
+    if (!list)
+        return;
+    for (i = 0; i < count; i++)
+        sys_strlcpy(list[i], paths[i], PATHLEN);
+    p->last_input = sys_ticks_ms();
+    raise_window(p);
+    open_list(p, list, count);
+    free(list);
 }
 
 /* ---------------- entry ---------------- */
@@ -987,14 +1190,14 @@ static int cmdline_files(int argc, char **argv, char (**out)[PATHLEN])
     for (i = 1; i < argc; i++) {
         char *dst = list[n];
         if (strstr(argv[i], "://")) {               /* a URL: leave it alone */
-            SDL_strlcpy(dst, argv[i], PATHLEN);
+            sys_strlcpy(dst, argv[i], PATHLEN);
         } else {
 #ifdef _WIN32
             if (!_fullpath(dst, argv[i], PATHLEN))
-                SDL_strlcpy(dst, argv[i], PATHLEN);
+                sys_strlcpy(dst, argv[i], PATHLEN);
 #else
             char *rp = realpath(argv[i], NULL);
-            SDL_strlcpy(dst, rp ? rp : argv[i], PATHLEN);
+            sys_strlcpy(dst, rp ? rp : argv[i], PATHLEN);
             free(rp);
 #endif
         }
@@ -1021,7 +1224,7 @@ static int write_icons(const char *dir)
             rc = 1;
         } else {
             snprintf(path, sizeof path, "%s/%s", dir, names[i]);
-            if (!SDL_SaveFile(path, png, n))
+            if (!sys_save_file(path, png, n))
                 rc = 1;
         }
         free(png);
@@ -1035,7 +1238,7 @@ int main(int argc, char **argv)
     Player *p = &g_player;
     char (*files)[PATHLEN] = NULL;
     int nfiles, w0, h0;
-    SDL_Window *win;
+    GLFWwindow *win;
 
     if (argc >= 2 && strcmp(argv[1], "--version") == 0) {
         printf("%s %s\n", APP_TITLE, APP_VERSION);
@@ -1044,31 +1247,20 @@ int main(int argc, char **argv)
     if (argc >= 3 && strcmp(argv[1], "--write-icons") == 0)
         return write_icons(argv[2]);
 
+    p->ipc_lock = sys_mutex_create();
     nfiles = cmdline_files(argc, argv, &files);
     if (plat_single_instance(files, nfiles)) {      /* handed over: we are done */
         free(files);
+        sys_mutex_destroy(p->ipc_lock);
         return 0;
     }
 
-    SDL_SetHint(SDL_HINT_APP_ID, "pure-player");
-    SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
-        if (!SDL_Init(SDL_INIT_VIDEO))
-            return 1;
+    if (!glfwInit()) {
+        free(files);
+        sys_mutex_destroy(p->ipc_lock);
+        return 1;
     }
-    {   /* PURE_DEBUG=1: name the audio driver so silent-driver builds
-         * are obvious ("dummy" = no sound, ever). */
-        const char *dbg = getenv("PURE_DEBUG");
-        if (dbg && *dbg && strcmp(dbg, "0") != 0) {
-            const char *drv = SDL_GetCurrentVideoDriver();
-            const char *adrv = SDL_GetCurrentAudioDriver();
-            fprintf(stderr, "[pure-init] video=%s audio=%s (audio driver "
-                            "\"dummy\" means no real audio backend was "
-                            "compiled in)\n",
-                    drv ? drv : "?", adrv ? adrv : "none");
-            fflush(stderr);
-        }
-    }
+
     av_log_set_level(AV_LOG_ERROR);
     avformat_network_init();
     ui_gfx_init();
@@ -1084,22 +1276,55 @@ int main(int argc, char **argv)
     p->last_mx = p->last_my = -1;
     p->dpi = 96;
     p->density = 1.0f;
-    SDL_strlcpy(p->title, APP_TITLE, sizeof p->title);
+    sys_strlcpy(p->title, APP_TITLE, sizeof p->title);
 
-    win = SDL_CreateWindow(APP_TITLE, 800, 484,
-                           SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS |
-                           SDL_WINDOW_HIGH_PIXEL_DENSITY);
-    if (!win)
+    glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
+    glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
+    glfwWindowHint(GLFW_DOUBLEBUFFER, GLFW_TRUE);
+    glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_TRUE);
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+
+    win = glfwCreateWindow(800, 484, APP_TITLE, NULL, NULL);
+    if (!win) {
+        ff_shutdown(p);
+        glfwTerminate();
         return 1;
+    }
     p->win = win;
-    SDL_SetWindowHitTest(win, hit_test, NULL);
+    glfwMakeContextCurrent(win);
+    glfwSwapInterval(1);
+    if (!glr_init()) {
+        glfwDestroyWindow(win);
+        ff_shutdown(p);
+        glfwTerminate();
+        return 1;
+    }
+
+    g_cur_h = glfwCreateStandardCursor(GLFW_HRESIZE_CURSOR);
+    g_cur_v = glfwCreateStandardCursor(GLFW_VRESIZE_CURSOR);
+    g_cur_nwse = glfwCreateStandardCursor(GLFW_RESIZE_NWSE_CURSOR);
+    g_cur_nesw = glfwCreateStandardCursor(GLFW_RESIZE_NESW_CURSOR);
+
+    glfwSetWindowCloseCallback(win, cb_close);
+    glfwSetFramebufferSizeCallback(win, cb_fb_size);
+    glfwSetWindowContentScaleCallback(win, cb_scale);
+    glfwSetWindowRefreshCallback(win, cb_refresh);
+    glfwSetWindowFocusCallback(win, cb_focus);
+    glfwSetCursorEnterCallback(win, cb_cursor_enter);
+    glfwSetCursorPosCallback(win, cb_cursor_pos);
+    glfwSetMouseButtonCallback(win, cb_mouse_button);
+    glfwSetScrollCallback(win, cb_scroll);
+    glfwSetKeyCallback(win, cb_key);
+    glfwSetDropCallback(win, cb_drop);
+
     update_scale(p);                                /* dpi, fonts, icons */
     w0 = S_(800);
     h0 = ui_cap_h(p) + S_(450);
-    SDL_SetWindowSize(win, (int)(w0 / p->density + 0.5f), (int)(h0 / p->density + 0.5f));
+    glfwSetWindowSize(win, (int)(w0 / p->density + 0.5f), (int)(h0 / p->density + 0.5f));
     plat_window_icon(p, 0);
-    SDL_SyncWindow(win);
-    SDL_ShowWindow(win);
+    glfwShowWindow(win);
     ui_invalidate_all(p);
 
     if (nfiles > 0)
@@ -1107,16 +1332,12 @@ int main(int argc, char **argv)
     free(files);
 
     {
-        Uint64 last_tick = 0;
-        while (!p->want_quit) {
-            SDL_Event e;
-            if (SDL_WaitEventTimeout(&e, 10)) {
-                do {
-                    handle_event(p, &e);
-                } while (SDL_PollEvent(&e));
-            }
-            if (SDL_GetTicks() - last_tick >= 10) {
-                last_tick = SDL_GetTicks();
+        uint64_t last_tick = 0;
+        while (!p->want_quit && !glfwWindowShouldClose(win)) {
+            glfwWaitEventsTimeout(0.01);
+            ui_drain_ipc(p);
+            if (sys_ticks_ms() - last_tick >= 10) {
+                last_tick = sys_ticks_ms();
                 on_timer(p);
             }
             ui_paint(p);
@@ -1126,11 +1347,17 @@ int main(int argc, char **argv)
     ff_shutdown(p);
     ui_free_fonts(p);
     ui_gfx_free();
-    free(g_drop);
+    glr_free();
+    if (g_cur_h) glfwDestroyCursor(g_cur_h);
+    if (g_cur_v) glfwDestroyCursor(g_cur_v);
+    if (g_cur_nwse) glfwDestroyCursor(g_cur_nwse);
+    if (g_cur_nesw) glfwDestroyCursor(g_cur_nesw);
     free(p->ico_px[0]);
     free(p->ico_px[1]);
-    SDL_DestroyWindow(win);
+    glfwDestroyWindow(win);
     plat_ipc_stop();
-    SDL_Quit();
+    free(p->ipc_list);
+    sys_mutex_destroy(p->ipc_lock);
+    glfwTerminate();
     return 0;
 }

@@ -1,13 +1,12 @@
-# build output (rebuilt by build_linux.sh / build_windows.bat)
+# build output (rebuilt by build_linux.sh / build_windows.sh)
 bin/
 
 # local build deps fetched by the build scripts
-sdl3/
-ffmpeg/
-sdl3-prefix/
-sdl3-src/
-build/
+deps/
+deps_win/
+src/miniaudio.h
+
+# intermediate / archive files
 *.o
-app_res.o
 *.zip
 *.7z

@@ -2,7 +2,11 @@
  * audio-master clock via an SDL audio stream, seeking with serial flushes,
  * PNG export, clipboard frame copy, frame step back/forward.
  */
+#define MINIAUDIO_IMPLEMENTATION
+#include "miniaudio.h"
 #include "player.h"
+#include <time.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,9 +14,9 @@
 
 #define WH_COUNT      10          /* audio queue: 10 x 40 ms = 400 ms */
 #define WH_MS         40
-#define PKTQ_MAX_V    (24 << 20)  /* video packet queue byte cap */
-#define PKTQ_MAX_A    (6 << 20)   /* audio packet queue byte cap */
-#define PKTQ_MAX_N    1200
+#define PKTQ_MAX_V    (8 << 20)   /* video packet queue byte cap */
+#define PKTQ_MAX_A    (2 << 20)   /* audio packet queue byte cap */
+#define PKTQ_MAX_N    600
 
 /* PURE_DEBUG=1 prints audio driver/device/callback diagnostics so
  * "no sound" reports come with facts. */
@@ -27,8 +31,8 @@ static int pure_dbg(void)
 }
 #define DBG(...) do { if (pure_dbg()) { fprintf(stderr, "[pure-audio] " __VA_ARGS__); fflush(stderr); } } while (0)
 
-#define LOCK(p)    SDL_LockMutex((p)->lock)
-#define UNLOCK(p)  SDL_UnlockMutex((p)->lock)
+#define LOCK(p)    sys_mutex_lock((p)->lock)
+#define UNLOCK(p)  sys_mutex_unlock((p)->lock)
 
 /* ============================ packet queue ============================ */
 
@@ -96,9 +100,9 @@ static PktNode *pktq_pop(PktQ *q)
 
 /* ============================ slot / fifo / history ============================ */
 
-#define SLOT_N      10                  /* BGRA slots (<= 1080p) */
-#define SLOT_N_BIG  7                   /* BGRA slots (larger than 1080p) */
-#define YH_BUDGET   (64 << 20)          /* bytes of decoded YUV kept for stepping */
+#define SLOT_N      6                   /* YUV slots (<= 1080p) */
+#define SLOT_N_BIG  4                   /* YUV slots (larger than 1080p) */
+#define YH_BUDGET   (48 << 20)          /* bytes of decoded YUV kept for stepping */
 
 /* The history stores decoded YUV frames (reference counted, about 3/8 of the
  * size of a BGRA frame), so it can reach back 30-48 frames for the same memory
@@ -139,15 +143,19 @@ static void yh_clear(Player *p)
 /* caller holds p->lock: give a slot back */
 static void slot_free(Player *p, int i)
 {
-    av_frame_free(&p->slot[i].yuv);
+    if (p->slot[i].yuv)
+        av_frame_unref(p->slot[i].yuv);
     p->slot[i].state = 0;
 }
 
-/* caller holds p->lock: move a slot's decoded frame into the history */
+/* caller holds p->lock: copy a slot's decoded frame ref into the history */
 static void slot_to_hist(Player *p, int i)
 {
-    yh_push(p, p->slot[i].yuv, p->slot[i].pts);
-    p->slot[i].yuv = NULL;
+    if (p->yh_cap > 0 && p->slot[i].yuv && p->slot[i].yuv->data[0]) {
+        AVFrame *c = av_frame_clone(p->slot[i].yuv);
+        if (c)
+            yh_push(p, c, p->slot[i].pts);
+    }
 }
 
 /* YUV (any format) -> BGRA with the stream's real matrix / range */
@@ -201,7 +209,12 @@ static int show_hist(Player *p, int pos)
         return 0;
     YEnt *e = yh_at(p, pos);
     Slot *v = &p->slot[p->view_slot];
-    if (!v->bgra || convert_bgra(&p->sws_view, e->f, v->bgra) < 0)
+    if (!v->yuv)
+        v->yuv = av_frame_alloc();
+    if (!v->yuv)
+        return 0;
+    av_frame_unref(v->yuv);
+    if (av_frame_ref(v->yuv, e->f) < 0)
         return 0;
     v->pts = e->pts;
     v->serial = p->cur_serial;
@@ -240,7 +253,30 @@ static void fifo_purge_stale(Player *p)
     }
 }
 
-/* caller holds p->lock; (re)allocate BGRA slots + history for a frame size */
+static int convert_yuv420p(struct SwsContext **ctx, const AVFrame *src, AVFrame *dst)
+{
+    int w = src->width, h = src->height;
+    *ctx = sws_getCachedContext(*ctx, w, h, src->format,
+                                w, h, AV_PIX_FMT_YUV420P,
+                                SWS_BILINEAR, NULL, NULL, NULL);
+    if (!*ctx)
+        return -1;
+    if (dst->format != AV_PIX_FMT_YUV420P || dst->width != w || dst->height != h) {
+        av_frame_unref(dst);
+        dst->format = AV_PIX_FMT_YUV420P;
+        dst->width = w;
+        dst->height = h;
+        if (av_frame_get_buffer(dst, 32) < 0)
+            return -1;
+    }
+    if (av_frame_make_writable(dst) < 0)
+        return -1;
+    sws_scale(*ctx, (const uint8_t *const *)src->data, src->linesize, 0, h,
+              dst->data, dst->linesize);
+    return 0;
+}
+
+/* caller holds p->lock; (re)allocate YUV slots + history for a frame size */
 static int ensure_slots(Player *p, int w, int h, int fmt)
 {
     int i, yb, cap;
@@ -265,16 +301,9 @@ static int ensure_slots(Player *p, int w, int h, int fmt)
         Slot *s = &p->slot[i];
         s->state = 0;
         s->serial = 0;
-        s->bgra = av_frame_alloc();
-        if (!s->bgra)
+        s->yuv = av_frame_alloc();
+        if (!s->yuv)
             break;
-        s->bgra->format = AV_PIX_FMT_BGRA;
-        s->bgra->width = w;
-        s->bgra->height = h;
-        if (av_frame_get_buffer(s->bgra, 64) < 0) {
-            av_frame_free(&s->bgra);
-            break;
-        }
     }
     p->slot_n = i;
     p->view_slot = -1;
@@ -289,62 +318,194 @@ static int ensure_slots(Player *p, int w, int h, int fmt)
 
 /* ============================ audio helpers ============================ */
 
-/* decoder hit EOF and everything queued has been played */
+static void ring_peek_s16(const Player *p, int frame_off, int16_t *dst, int nframes)
+{
+    int pos = (p->ring_r + frame_off * 4) % p->ring_cap;
+    int bytes = nframes * 4;
+    int first = p->ring_cap - pos;
+    if (first > bytes) first = bytes;
+    memcpy(dst, p->ring + pos, (size_t)first);
+    if (bytes > first)
+        memcpy((uint8_t *)dst + first, p->ring, (size_t)(bytes - first));
+}
+
+static void wsola_step(Player *p, double spd)
+{
+    enum { OL = 256, H_OUT = 512, W = OL + H_OUT, SEARCH = 64 };
+    int16_t grain[W * 2];
+    int need_bytes = (W + SEARCH) * 4;
+    if (!p->ring || p->ring_used < need_bytes)
+        return;
+
+    double adv_f = (double)H_OUT * spd + p->wsola_frac;
+    int adv = (int)adv_f;
+    if (adv < 1) adv = 1;
+    if (adv * 4 > p->ring_used)
+        return;
+    p->wsola_frac = adv_f - (double)adv;
+
+    int best_off = 0;
+    if (p->wsola_init) {
+        int64_t best_err = INT64_MAX;
+        for (int off = 0; off <= SEARCH; off += 2) {
+            int64_t err = 0;
+            for (int k = 0; k < OL; k += 4) {
+                int idx = (p->ring_r + (off + k) * 4) % p->ring_cap;
+                const int16_t *sp = (const int16_t *)(p->ring + idx);
+                int32_t dl = (int32_t)p->wsola_prev[k * 2] - sp[0];
+                int32_t dr = (int32_t)p->wsola_prev[k * 2 + 1] - sp[1];
+                err += (dl < 0 ? -dl : dl) + (dr < 0 ? -dr : dr);
+            }
+            if (err < best_err) {
+                best_err = err;
+                best_off = off;
+            }
+        }
+    }
+
+    ring_peek_s16(p, best_off, grain, W);
+    if (p->wsola_init) {
+        for (int k = 0; k < OL; k++) {
+            float a = (float)k / (float)OL;
+            float b = 1.0f - a;
+            grain[k * 2]     = (int16_t)(p->wsola_prev[k * 2]     * b + grain[k * 2]     * a);
+            grain[k * 2 + 1] = (int16_t)(p->wsola_prev[k * 2 + 1] * b + grain[k * 2 + 1] * a);
+        }
+    }
+    memcpy(p->wsola_prev, grain + H_OUT * 2, (size_t)OL * 4);
+    p->wsola_init = 1;
+
+    int cap = (int)(sizeof(p->wsola_out) / 4);
+    for (int k = 0; k < H_OUT && p->wsola_out_n < cap; k++) {
+        int wi = (p->wsola_out_r + p->wsola_out_n) % cap;
+        p->wsola_out[wi * 2]     = grain[k * 2];
+        p->wsola_out[wi * 2 + 1] = grain[k * 2 + 1];
+        p->wsola_out_n++;
+    }
+
+    int adv_bytes = adv * 4;
+    p->ring_r = (p->ring_r + adv_bytes) % p->ring_cap;
+    p->ring_used -= adv_bytes;
+    p->frames_played += (uint64_t)adv;
+}
+
+static void ma_data_cb(ma_device *dev, void *out, const void *in, ma_uint32 frames)
+{
+    (void)in;
+    Player *p = (Player *)dev->pUserData;
+    int bytes = (int)frames * 4;
+    int copied = 0;
+    double spd = (p->speed > 0.1) ? p->speed : 1.0;
+
+    sys_mutex_lock(p->audio_lock);
+    if (!p->paused && p->ring) {
+        if (spd > 1.005 || p->wsola_out_n > 0) {
+            int cap = (int)(sizeof(p->wsola_out) / 4);
+            while (spd > 1.005 && p->wsola_out_n < (int)frames) {
+                int prev_n = p->wsola_out_n;
+                wsola_step(p, spd);
+                if (p->wsola_out_n == prev_n)
+                    break;
+            }
+            int take_f = ((int)frames < p->wsola_out_n) ? (int)frames : p->wsola_out_n;
+            if (take_f > 0) {
+                int first_f = cap - p->wsola_out_r;
+                if (first_f > take_f) first_f = take_f;
+                memcpy(out, p->wsola_out + p->wsola_out_r * 2, (size_t)first_f * 4);
+                if (take_f > first_f)
+                    memcpy((uint8_t *)out + first_f * 4, p->wsola_out,
+                           (size_t)(take_f - first_f) * 4);
+                p->wsola_out_r = (p->wsola_out_r + take_f) % cap;
+                p->wsola_out_n -= take_f;
+                copied = take_f * 4;
+            }
+            if (spd <= 1.005 && p->wsola_out_n == 0)
+                p->wsola_init = 0;
+        }
+        if (spd <= 1.005 && copied < bytes && p->ring_used > 0) {
+            int rem = bytes - copied;
+            int take = (rem < p->ring_used) ? rem : p->ring_used;
+            int first = p->ring_cap - p->ring_r;
+            if (first > take) first = take;
+            memcpy((uint8_t *)out + copied, p->ring + p->ring_r, (size_t)first);
+            if (take > first)
+                memcpy((uint8_t *)out + copied + first, p->ring, (size_t)(take - first));
+            p->ring_r = (p->ring_r + take) % p->ring_cap;
+            p->ring_used -= take;
+            p->frames_played += (uint64_t)(take / 4);
+            copied += take;
+        }
+    }
+    sys_mutex_unlock(p->audio_lock);
+
+    if (copied < bytes)
+        memset((uint8_t *)out + copied, 0, (size_t)(bytes - copied));
+
+    float g = p->muted ? 0.0f : (float)p->volume;
+    if (g < 0.0f) g = 0.0f;
+    if (g > 1.0f) g = 1.0f;
+    if (copied > 0 && g < 0.999f) {
+        int16_t *s = (int16_t *)out;
+        int n = copied / 2;
+        for (int i = 0; i < n; i++)
+            s[i] = (int16_t)((float)s[i] * g);
+    }
+}
+
 static int audio_drained(const Player *p)
 {
     if (!p->audio_done)
         return 0;
-    return !p->astream || SDL_GetAudioStreamQueued(p->astream) <= 0;
+    if (!p->ma_init || !p->audio_lock)
+        return 1;
+    sys_mutex_lock(p->audio_lock);
+    int used = p->ring_used;
+    sys_mutex_unlock(p->audio_lock);
+    return used <= 0;
 }
 
-/* audio thread only: queue converted samples. Waits while ~400 ms are already
- * queued instead of dropping audio. 0 = playback closed or a seek made this
- * data stale. */
 static int audio_put(Player *p, const uint8_t *d, int n, int serial)
 {
-    if (!p->astream || n <= 0)
+    if (!p->ma_init || !p->ring || n <= 0)
         return 0;
-    if (pure_dbg()) {         /* heartbeat: data is flowing and where it sits */
-        static Uint64 t0 = 0;
-        Uint64 now = SDL_GetTicks();
-        if (!t0)
-            t0 = now;
-        if (now - t0 < 3000 || (now - t0) % 5000 < 20)
-            DBG("put %6d bytes, queued=%6d, written=%llu\n",
-                n, (int)SDL_GetAudioStreamQueued(p->astream),
-                (unsigned long long)p->samples_written);
-    }
-    while (SDL_GetAudioStreamQueued(p->astream) > p->aq_max) {
+    for (;;) {
         if (p->quit || serial != p->cur_serial)
             return 0;
-        SDL_Delay(4);
+        sys_mutex_lock(p->audio_lock);
+        int free_bytes = p->ring_cap - p->ring_used;
+        int over_max = (p->ring_used + n > p->aq_max);
+        if (free_bytes >= n && !over_max) {
+            int first = p->ring_cap - p->ring_w;
+            if (first > n) first = n;
+            memcpy(p->ring + p->ring_w, d, (size_t)first);
+            if (n > first)
+                memcpy(p->ring, d + first, (size_t)(n - first));
+            p->ring_w = (p->ring_w + n) % p->ring_cap;
+            p->ring_used += n;
+            p->frames_written += (uint64_t)(n / 4);
+            sys_mutex_unlock(p->audio_lock);
+            return 1;
+        }
+        sys_mutex_unlock(p->audio_lock);
+        sys_sleep_ms(4);
     }
-    if (p->quit || serial != p->cur_serial)
-        return 0;
-    SDL_LockAudioStream(p->astream);
-    if (SDL_PutAudioStreamData(p->astream, d, n))
-        p->samples_written += (unsigned long long)(n / 4);
-    SDL_UnlockAudioStream(p->astream);
-    return 1;
 }
 
-/* audio thread only */
 static void audio_reset(Player *p)
 {
-    if (p->astream) {
-        SDL_PauseAudioStreamDevice(p->astream);
-        SDL_LockAudioStream(p->astream);
-        SDL_ClearAudioStream(p->astream);
-        p->samples_written = 0;
-        SDL_UnlockAudioStream(p->astream);
-        SDL_FlushAudioStreamDevice(p->astream);    /* drop device-side audio */
-        if (!p->paused)
-            SDL_ResumeAudioStreamDevice(p->astream);
-        if (p->paused)
-            SDL_PauseAudioStreamDevice(p->astream);
+    if (p->audio_lock) {
+        sys_mutex_lock(p->audio_lock);
+        p->ring_r = p->ring_w = p->ring_used = 0;
+        p->frames_written = 0;
+        p->frames_played = 0;
+        p->wsola_init = 0;
+        p->wsola_out_r = 0;
+        p->wsola_out_n = 0;
+        p->wsola_frac = 0.0;
+        sys_mutex_unlock(p->audio_lock);
     }
     p->audio_base = p->audio_target;
-    p->audio_started = 0;       /* first frame at/after the target sets the base */
+    p->audio_started = 0;
     p->aclk_valid = 0;
 }
 
@@ -434,17 +595,30 @@ static void push_display_frame(Player *p, AVFrame *fr, int serial)
         UNLOCK(p);
         if (idx >= 0)
             break;
-        SDL_Delay(2);       /* ui hasn't consumed anything yet: wait */
+        sys_sleep_ms(2);       /* ui hasn't consumed anything yet: wait */
     }
 
     Slot *s = &p->slot[idx];
-    if (convert_bgra(&p->sws, fr, s->bgra) < 0) {
+    if (!s->yuv) s->yuv = av_frame_alloc();
+    if (!s->yuv) {
         LOCK(p);
         s->state = 0;
         UNLOCK(p);
         return;
     }
-    s->yuv = (p->yh_cap > 0) ? av_frame_clone(fr) : NULL;
+    av_frame_unref(s->yuv);
+    int conv_ok = 0;
+    if (fr->format == AV_PIX_FMT_YUV420P) {
+        conv_ok = (av_frame_ref(s->yuv, fr) == 0);
+    } else {
+        conv_ok = (convert_yuv420p(&p->sws_yuv, fr, s->yuv) == 0);
+    }
+    if (!conv_ok) {
+        LOCK(p);
+        s->state = 0;
+        UNLOCK(p);
+        return;
+    }
 
     LOCK(p);
     if (!p->quit && serial == p->cur_serial) {
@@ -496,17 +670,145 @@ static void do_seek(Player *p)
     p->pend_mode = p->seek_mode;
     p->pend_slot = -1;
     p->seek_pending = (p->vs >= 0) ? 1 : 0;
+    {
+        int k = 0;
+        for (int j = 0; j < p->sub_q_n; j++) {
+            if (t >= p->sub_q[j].start - 0.5 && t <= p->sub_q[j].end + 0.5)
+                p->sub_q[k++] = p->sub_q[j];
+        }
+        p->sub_q_n = k;
+    }
+    if (p->sctx)
+        avcodec_flush_buffers(p->sctx);
     UNLOCK(p);
 
     p->sys_base = t;
-    p->sys_t0_ticks = SDL_GetPerformanceCounter();
+    p->sys_t0_ticks = sys_perf_counter();
     if (p->has_audio) {
         p->audio_target = t;
         p->audio_reset_pending = 1;
     }
 }
 
-static int SDLCALL demux_thread(void *arg)
+static void sub_strip_ass(const char *src, char *dst, int cap, int is_ass)
+{
+    int i = 0, commas = 0, in_tag = 0;
+    if (!src || cap <= 1) {
+        if (cap > 0) dst[0] = 0;
+        return;
+    }
+    if (is_ass) {
+        /* "Dialogue: ..." has 9 commas; Matroska ASS packet has 8 commas */
+        int need = (strncmp(src, "Dialogue:", 9) == 0) ? 9 : 8;
+        const char *q = src;
+        while (*q && commas < need) {
+            if (*q == ',') commas++;
+            q++;
+        }
+        if (commas == need)
+            src = q;
+    }
+    while (*src && i < cap - 1) {
+        if (*src == '{') {
+            in_tag = 1;
+            src++;
+            continue;
+        }
+        if (in_tag) {
+            if (*src == '}')
+                in_tag = 0;
+            src++;
+            continue;
+        }
+        if (src[0] == '\\' && (src[1] == 'N' || src[1] == 'n')) {
+            dst[i++] = '\n';
+            src += 2;
+            continue;
+        }
+        if (src[0] == '\\' && src[1] == 'h') {
+            dst[i++] = ' ';
+            src += 2;
+            continue;
+        }
+        if (*src != '\r')
+            dst[i++] = *src;
+        src++;
+    }
+    while (i > 0 && (dst[i - 1] == '\n' || dst[i - 1] == ' '))
+        i--;
+    dst[i] = 0;
+}
+
+static void decode_sub_pkt(Player *p, AVPacket *pkt)
+{
+    AVSubtitle sub;
+    int got = 0;
+    if (!p->sctx || pkt->stream_index != p->ss)
+        return;
+    if (avcodec_decode_subtitle2(p->sctx, &sub, &got, pkt) < 0 || !got)
+        return;
+    AVStream *st = p->fmt->streams[p->ss];
+    double tb = av_q2d(st->time_base);
+    double pts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts * tb :
+                 (pkt->dts != AV_NOPTS_VALUE) ? pkt->dts * tb : ff_clock(p);
+    double start = pts + (double)sub.start_display_time / 1000.0;
+    double dur_s = (sub.end_display_time > sub.start_display_time)
+                   ? (double)(sub.end_display_time - sub.start_display_time) / 1000.0
+                   : (pkt->duration > 0 ? (double)pkt->duration * tb : 4.0);
+    if (dur_s < 0.2) dur_s = 2.0;
+    double end = start + dur_s;
+    char buf[512];
+    int pos = 0;
+    buf[0] = 0;
+    for (unsigned r = 0; r < sub.num_rects && pos < (int)sizeof(buf) - 2; r++) {
+        AVSubtitleRect *rc = sub.rects[r];
+        const char *txt = NULL;
+        int is_ass = 0;
+        if (rc->type == SUBTITLE_ASS && rc->ass) {
+            txt = rc->ass;
+            is_ass = 1;
+        } else if (rc->type == SUBTITLE_TEXT && rc->text) {
+            txt = rc->text;
+        }
+        if (txt && *txt) {
+            char line[512];
+            sub_strip_ass(txt, line, sizeof line, is_ass);
+            if (line[0]) {
+                if (pos > 0 && pos < (int)sizeof(buf) - 2)
+                    buf[pos++] = '\n';
+                int n = snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%s", line);
+                if (n > 0)
+                    pos += (pos + n < (int)sizeof(buf)) ? n : (int)sizeof(buf) - 1 - pos;
+            }
+        }
+    }
+    avsubtitle_free(&sub);
+    if (buf[0]) {
+        int dup = 0;
+        for (int j = 0; j < p->sub_q_n; j++) {
+            if (strcmp(p->sub_q[j].text, buf) == 0 &&
+                start <= p->sub_q[j].end + 0.1 &&
+                end >= p->sub_q[j].start - 0.1) {
+                if (start < p->sub_q[j].start) p->sub_q[j].start = start;
+                if (end > p->sub_q[j].end) p->sub_q[j].end = end;
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) {
+            if (p->sub_q_n == SUB_Q) {
+                memmove(&p->sub_q[0], &p->sub_q[1], (size_t)(SUB_Q - 1) * sizeof(SubEnt));
+                p->sub_q_n--;
+            }
+            SubEnt *e = &p->sub_q[p->sub_q_n++];
+            sys_strlcpy(e->text, buf, sizeof e->text);
+            e->start = start;
+            e->end = end;
+        }
+    }
+}
+
+static int demux_thread(void *arg)
 {
     Player *p = (Player *)arg;
     AVPacket *pkt = av_packet_alloc();
@@ -517,11 +819,24 @@ static int SDLCALL demux_thread(void *arg)
         }
         int r = av_read_frame(p->fmt, pkt);
         if (r < 0) {
+            if (r == AVERROR(EAGAIN)) {
+                sys_sleep_ms(5);
+                continue;
+            }
             p->eof = 1;
-            SDL_Delay(12);
+            sys_sleep_ms(12);
             continue;
         }
         int si = pkt->stream_index;
+        if (si == p->ss && p->sctx) {
+            LOCK(p);
+            int active = (si == p->ss && p->sctx != NULL);
+            if (active)
+                decode_sub_pkt(p, pkt);
+            UNLOCK(p);
+            av_packet_unref(pkt);
+            continue;
+        }
         PktQ *q = (si == p->vs) ? &p->pqv :
                   (si == p->as && p->has_audio) ? &p->pqa : NULL;
         if (!q) {
@@ -538,7 +853,7 @@ static int SDLCALL demux_thread(void *arg)
                 break;
             if (p->quit || p->seek_req)
                 break;    /* drop; seek will flush anyway */
-            SDL_Delay(8);
+            sys_sleep_ms(8);
         }
         av_packet_unref(pkt);
     }
@@ -546,7 +861,7 @@ static int SDLCALL demux_thread(void *arg)
     return 0;
 }
 
-static int SDLCALL video_thread(void *arg)
+static int video_thread(void *arg)
 {
     Player *p = (Player *)arg;
     AVFrame *fr = av_frame_alloc();
@@ -571,7 +886,7 @@ static int SDLCALL video_thread(void *arg)
                     }
                 }
             } else {
-                SDL_Delay(8);
+                sys_sleep_ms(8);
             }
             continue;
         }
@@ -597,7 +912,7 @@ static int SDLCALL video_thread(void *arg)
     return 0;
 }
 
-static int SDLCALL audio_thread(void *arg)
+static int audio_thread(void *arg)
 {
     Player *p = (Player *)arg;
     AVFrame *fr = av_frame_alloc();
@@ -628,7 +943,7 @@ static int SDLCALL audio_thread(void *arg)
                     }
                 }
             } else {
-                SDL_Delay(8);
+                sys_sleep_ms(8);
             }
             continue;
         }
@@ -661,39 +976,30 @@ static int SDLCALL audio_thread(void *arg)
 
 void ff_init(Player *p)
 {
-    p->lock = SDL_CreateMutex();
-    p->pc_freq = SDL_GetPerformanceFrequency();
+    p->lock = sys_mutex_create();
+    p->pc_freq = sys_perf_freq();
+    p->speed = 1.0;
+    p->speed_target = 1.0;
 }
 
 double ff_clock(Player *p)
 {
-    if (!p->has_audio || !p->astream || p->clock_sys) {
+    double spd = (p->speed > 0.1) ? p->speed : 1.0;
+    if (!p->has_audio || !p->ma_init || p->clock_sys) {
         if (p->paused)
             return p->sys_base;
-        double dt = (double)(SDL_GetPerformanceCounter() - p->sys_t0_ticks) /
+        double dt = (double)(sys_perf_counter() - p->sys_t0_ticks) /
                     (double)p->pc_freq;
-        return p->sys_base + dt;
+        return p->sys_base + dt * spd;
     }
 
-    /* audible position = frames handed to the stream minus everything not
-     * yet audible, taken from the audio backend's true timing (PipeWire
-     * pw_stream_get_time / Pulse latency / ALSA delay; waveOutGetPosition
-     * equivalent). Includes all server-side latency, which the old
-     * dev_frames guess ignored - that made the clock run ahead and the
-     * audio lag behind the video. The device updates it in whole periods,
-     * so the small filter below turns that into a smooth clock. */
-    Uint64 wr, pend = 0;
-    SDL_LockAudioStream(p->astream);
-    wr = p->samples_written;
-    SDL_UnlockAudioStream(p->astream);
-    if (!SDL_GetAudioStreamPendingFrames(p->astream, &pend) || wr < pend)
-        pend = wr;      /* nothing audible yet, or backend without timing */
-    double pos = (double)(wr - pend);
-    if (pos < 0)
-        pos = 0;
-    double raw = p->audio_base + pos / (double)p->sample_rate;
+    uint64_t played = 0;
+    sys_mutex_lock(p->audio_lock);
+    played = p->frames_played;
+    sys_mutex_unlock(p->audio_lock);
+    double raw = p->audio_base + (double)played / (double)p->sample_rate;
 
-    Uint64 now = SDL_GetPerformanceCounter();
+    uint64_t now = sys_perf_counter();
     double clk = raw;
     if (p->paused || !p->aclk_valid) {
         p->aclk_est = raw;
@@ -703,7 +1009,7 @@ double ff_clock(Player *p)
         double dt = (double)(now - p->aclk_t) / (double)p->pc_freq;
         if (dt > 0.25)
             dt = 0.25;
-        clk = p->aclk_est + dt;
+        clk = p->aclk_est + dt * spd;
         double err = raw - clk;
         if (fabs(err) > 0.1)
             clk = raw;
@@ -816,19 +1122,19 @@ int ff_scrub(Player *p, double t)
         double pos = p->last_vpts;              /* newest frame the decoder produced */
         if (t > newest && !p->video_done) {
             if (kfp >= 0)
-                fwd = (pos >= kfp - 1e-4);      /* already past t's keyframe */
+                fwd = (pos >= kfp - 1e-4 && t - pos < 1.5);
             else
-                fwd = (t - pos < 3.0);          /* no index: only short hops */
+                fwd = (t - pos < 1.5);
         }
         if (fwd) {
             p->pend_target = t;
-            p->pend_mode = 0;
+            p->pend_mode = 2;                   /* fast scrub preview */
             p->seek_pending = 1;
         }
     }
     UNLOCK(p);
     if (!fwd)
-        seek_common(p, t, 0);
+        seek_common(p, t, 2);                   /* instant keyframe preview while dragging */
     return 0;
 }
 
@@ -837,28 +1143,37 @@ void ff_set_paused(Player *p, int pause)
     if (!p->playing || pause == p->paused)
         return;
     if (pause) {
-        if (p->astream)
-            SDL_PauseAudioStreamDevice(p->astream);
         p->sys_base = ff_clock(p);
         p->paused = 1;
+        p->aclk_valid = 0;
     } else {
         p->paused = 0;
+        p->aclk_valid = 0;
         if (p->stepped && p->shown_slot >= 0) {
-            double pts = p->slot[p->shown_slot].pts;   /* ui-owned slot */
-            ff_seek(p, pts);                           /* clears stepped */
+            double pts = p->slot[p->shown_slot].pts;
+            ff_seek(p, pts);
         }
         p->stepped = 0;
-        if (p->astream)
-            SDL_ResumeAudioStreamDevice(p->astream);
-        p->sys_t0_ticks = SDL_GetPerformanceCounter();
+        p->sys_t0_ticks = sys_perf_counter();
     }
 }
 
 void ff_set_volume(Player *p)
 {
-    if (!p->astream)
+    (void)p;
+}
+
+void ff_set_speed(Player *p, double spd)
+{
+    if (spd < 0.25) spd = 0.25;
+    if (spd > 4.0) spd = 4.0;
+    if (fabs(spd - p->speed) < 1e-4)
         return;
-    SDL_SetAudioStreamGain(p->astream, p->muted ? 0.0f : (float)p->volume);
+    if (p->playing && !p->paused && (!p->has_audio || !p->ma_init || p->clock_sys)) {
+        p->sys_base = ff_clock(p);
+        p->sys_t0_ticks = sys_perf_counter();
+    }
+    p->speed = spd;
 }
 
 int ff_step_fwd(Player *p)
@@ -940,7 +1255,7 @@ int ff_tick(Player *p)
             while (p->fifo_n > 0) {
                 int s = p->fifo[p->fifo_r];
                 fifo_pop(p);
-                if (p->slot[s].pts + 0.04 < p->pend_target) {
+                if (p->pend_mode != 2 && p->slot[s].pts + 0.04 < p->pend_target) {
                     slot_to_hist(p, s);
                     slot_free(p, s);
                     continue;
@@ -960,7 +1275,7 @@ int ff_tick(Player *p)
         if (p->has_audio && !p->clock_sys && p->vs >= 0 && audio_drained(p)) {
             /* audio ended before the video: keep the clock running */
             p->sys_base = ff_clock(p);
-            p->sys_t0_ticks = SDL_GetPerformanceCounter();
+            p->sys_t0_ticks = sys_perf_counter();
             p->clock_sys = 1;
         }
         double clk = ff_clock(p);
@@ -1087,48 +1402,73 @@ done:
     return ret;
 }
 
+static AVFrame *slot_to_bgra(const AVFrame *yuv)
+{
+    if (!yuv || !yuv->data[0]) return NULL;
+    AVFrame *bgra = av_frame_alloc();
+    if (!bgra) return NULL;
+    bgra->format = AV_PIX_FMT_BGRA;
+    bgra->width = yuv->width;
+    bgra->height = yuv->height;
+    if (av_frame_get_buffer(bgra, 32) < 0) {
+        av_frame_free(&bgra);
+        return NULL;
+    }
+    struct SwsContext *sws = NULL;
+    if (convert_bgra(&sws, yuv, bgra) < 0) {
+        sws_freeContext(sws);
+        av_frame_free(&bgra);
+        return NULL;
+    }
+    sws_freeContext(sws);
+    return bgra;
+}
+
 int ff_save_frame_png(Player *p, char *out_name, int out_cap)
 {
     int ret = -1;
     uint8_t *png = NULL;
     size_t pn = 0;
-    if (p->shown_slot < 0 || !p->slot[p->shown_slot].bgra)
+    if (p->shown_slot < 0 || !p->slot[p->shown_slot].yuv)
         return -1;
-    AVFrame *src = p->slot[p->shown_slot].bgra;
-    if (ff_png_from_bgra(src->data[0], src->width, src->height, src->linesize[0],
-                         0, &png, &pn) != 0)
+    AVFrame *src = slot_to_bgra(p->slot[p->shown_slot].yuv);
+    if (!src) return -3;
+    int enc = ff_png_from_bgra(src->data[0], src->width, src->height, src->linesize[0],
+                               0, &png, &pn);
+    av_frame_free(&src);
+    if (enc != 0)
         return -3;
 
-    /* path: Pictures/pure_YYYYMMDD_HHMMSS_mmm.png */
     char name[96], full[PATHLEN + 96];
-    SDL_Time t = 0;
-    SDL_DateTime dt;
-    SDL_zero(dt);
-    SDL_GetCurrentTime(&t);
-    SDL_TimeToDateTime(t, &dt, true);
+    time_t now = time(NULL);
+    struct tm tm_now;
+#ifdef _WIN32
+    localtime_s(&tm_now, &now);
+#else
+    localtime_r(&now, &tm_now);
+#endif
     snprintf(name, sizeof name, "pure_%04d%02d%02d_%02d%02d%02d_%03d.png",
-             dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second,
-             (int)((t % 1000000000LL) / 1000000));
-    char homepics[PATHLEN];
-    const char *dir = SDL_GetUserFolder(SDL_FOLDER_PICTURES);
-    if (!dir || !*dir) {                    /* no user-dirs config: ~/Pictures */
-        const char *home = SDL_GetUserFolder(SDL_FOLDER_HOME);
-        if (home && *home) {
-            size_t hl = strlen(home);
-            snprintf(homepics, sizeof homepics, "%s%sPictures/", home,
-                     (home[hl - 1] == '/' || home[hl - 1] == '\\') ? "" : "/");
-            dir = homepics;
-        }
-    }
-    if (dir && *dir) {
-        size_t dl = strlen(dir);
-        SDL_CreateDirectory(dir);
-        snprintf(full, sizeof full, "%s%s%s", dir,
-                 (dir[dl - 1] == '/' || dir[dl - 1] == '\\') ? "" : "/", name);
+             tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+             tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
+             (int)(sys_ticks_ms() % 1000));
+
+    const char *home = getenv("USERPROFILE");
+    if (!home || !*home) home = getenv("HOME");
+    if (home && *home) {
+        char dir[PATHLEN];
+        size_t hl = strlen(home);
+        snprintf(dir, sizeof dir, "%s%sPictures", home,
+                 (home[hl - 1] == '/' || home[hl - 1] == '\\') ? "" : "/");
+#ifdef _WIN32
+        CreateDirectoryA(dir, NULL);
+#else
+        mkdir(dir, 0755);
+#endif
+        snprintf(full, sizeof full, "%s/%s", dir, name);
     } else {
         snprintf(full, sizeof full, "./%s", name);
     }
-    if (SDL_SaveFile(full, png, pn)) {
+    if (sys_save_file(full, png, pn)) {
         if (out_name && out_cap > 0) {
             strncpy(out_name, name, (size_t)out_cap - 1);
             out_name[out_cap - 1] = 0;
@@ -1141,11 +1481,13 @@ int ff_save_frame_png(Player *p, char *out_name, int out_cap)
 
 int ff_copy_frame(Player *p)
 {
-    if (p->shown_slot < 0 || !p->slot[p->shown_slot].bgra)
+    if (p->shown_slot < 0 || !p->slot[p->shown_slot].yuv)
         return -1;
-    AVFrame *src = p->slot[p->shown_slot].bgra;
-    return plat_clip_image(p, src->data[0], src->width, src->height,
-                           src->linesize[0]) == 0 ? 0 : -3;
+    AVFrame *src = slot_to_bgra(p->slot[p->shown_slot].yuv);
+    if (!src) return -3;
+    int r = plat_clip_image(p, src->data[0], src->width, src->height, src->linesize[0]);
+    av_frame_free(&src);
+    return r == 0 ? 0 : -3;
 }
 
 /* ---------------- open / close ---------------- */
@@ -1214,7 +1556,17 @@ int ff_open(Player *p, const char *path)
     if (!f)
         return -1;
     f->flags |= AVFMT_FLAG_GENPTS;
-    if (avformat_open_input(&f, path, NULL, NULL) < 0)
+    AVDictionary *opts = NULL;
+    if (strstr(path, "://")) {
+        av_dict_set(&opts, "reconnect", "1", 0);
+        av_dict_set(&opts, "reconnect_streamed", "1", 0);
+        av_dict_set(&opts, "reconnect_delay_max", "5", 0);
+        av_dict_set(&opts, "rw_timeout", "10000000", 0);
+        av_dict_set(&opts, "user_agent", "PurePlayer/2.0.0", 0);
+    }
+    int open_rc = avformat_open_input(&f, path, NULL, &opts);
+    av_dict_free(&opts);
+    if (open_rc < 0)
         return -1;
     if (avformat_find_stream_info(f, NULL) < 0) {
         avformat_close_input(&f);
@@ -1222,10 +1574,13 @@ int ff_open(Player *p, const char *path)
     }
     p->fmt = f;
 
-    /* pick streams: first video (skip attached art), first audio */
+    /* pick streams: first video (skip attached art), first audio, collect subtitles */
     unsigned i;
     int cs = -1;                        /* attached picture (cover art) stream */
-    p->vs = p->as = -1;
+    p->vs = p->as = p->ss = -1;
+    p->sub_n = 0;
+    p->sub_cur = -1;
+    p->sub_q_n = 0;
     for (i = 0; i < f->nb_streams; i++) {
         AVStream *st = f->streams[i];
         AVCodecParameters *par = st->codecpar;
@@ -1234,7 +1589,14 @@ int ff_open(Player *p, const char *path)
             p->vs = (int)i;
         else if (par->codec_type == AVMEDIA_TYPE_AUDIO && p->as < 0)
             p->as = (int)i;
-        else if (par->codec_type == AVMEDIA_TYPE_VIDEO &&
+        else if (par->codec_type == AVMEDIA_TYPE_SUBTITLE && p->sub_n < SUB_MAX) {
+            SubTrack *t = &p->sub_tracks[p->sub_n++];
+            AVDictionaryEntry *lang = av_dict_get(st->metadata, "language", NULL, 0);
+            AVDictionaryEntry *tit = av_dict_get(st->metadata, "title", NULL, 0);
+            t->stream_idx = (int)i;
+            sys_strlcpy(t->lang, (lang && lang->value) ? lang->value : "", sizeof t->lang);
+            sys_strlcpy(t->title, (tit && tit->value) ? tit->value : "", sizeof t->title);
+        } else if (par->codec_type == AVMEDIA_TYPE_VIDEO &&
                  (st->disposition & AV_DISPOSITION_ATTACHED_PIC) && cs < 0)
             cs = (int)i;
     }
@@ -1247,7 +1609,7 @@ int ff_open(Player *p, const char *path)
             p->vctx = avcodec_alloc_context3(c);
             if (p->vctx) {
                 avcodec_parameters_to_context(p->vctx, st->codecpar);
-                p->vctx->thread_count = 0;
+                p->vctx->thread_count = 4;
                 if (avcodec_open2(p->vctx, c, NULL) < 0) {
                     avcodec_free_context(&p->vctx);
                 }
@@ -1331,43 +1693,36 @@ int ff_open(Player *p, const char *path)
                                 &p->actx->ch_layout, p->actx->sample_fmt,
                                 p->actx->sample_rate, 0, NULL) == 0) {
             swr_init(p->swr);
-            SDL_AudioSpec want, ds;
-            int df = 0;
-            SDL_zero(want);
-            want.format = SDL_AUDIO_S16;
-            want.channels = 2;
-            want.freq = rate;
-            p->astream = SDL_OpenAudioDeviceStream(
-                             SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &want, NULL, NULL);
-            if (p->astream) {
-                SDL_zero(ds);
-                if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(p->astream),
-                                             &ds, &df) && ds.freq > 0 && df > 0) {
-                    p->dev_frames = (int)((int64_t)df * rate / ds.freq);
-                    DBG("device: %d Hz %dch fmt=%d, %d frames/period (dev %d Hz)\n",
-                        ds.freq, (int)ds.channels, (int)ds.format,
-                        p->dev_frames, ds.freq);
+            p->audio_lock = sys_mutex_create();
+            p->sample_rate = rate;
+            p->aq_max = (rate * 4 * 5) / 10;
+            p->ring_cap = rate * 4;
+            p->ring = (uint8_t *)calloc(1, (size_t)p->ring_cap);
+            p->ring_r = p->ring_w = p->ring_used = 0;
+            p->aubuf_cap = 65536;
+            p->aubuf = av_mallocz((size_t)p->aubuf_cap);
+            ma_device *dev = (ma_device *)calloc(1, sizeof(ma_device));
+            if (p->audio_lock && p->ring && p->aubuf && dev) {
+                ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
+                cfg.playback.format   = ma_format_s16;
+                cfg.playback.channels = 2;
+                cfg.sampleRate        = (ma_uint32)rate;
+                cfg.dataCallback      = ma_data_cb;
+                cfg.pUserData         = p;
+                if (ma_device_init(NULL, &cfg, dev) == MA_SUCCESS) {
+                    p->ma_dev = dev;
+                    p->ma_init = 1;
+                    p->has_audio = 1;
                 } else {
-                    p->dev_frames = rate / 50;
-                    DBG("device format unknown, assuming %d Hz / %d frames\n",
-                        rate, p->dev_frames);
-                }
-                p->sample_rate = rate;
-                p->aq_max = rate * 4 * WH_COUNT * WH_MS / 1000;
-                p->aubuf_cap = 65536;
-                p->aubuf = av_mallocz((size_t)p->aubuf_cap);
-                p->has_audio = (p->aubuf != NULL);
-                if (!p->has_audio) {
-                    SDL_DestroyAudioStream(p->astream);
-                    p->astream = NULL;
+                    free(dev);
                 }
             } else {
-                DBG("SDL_OpenAudioDeviceStream FAILED: %s\n", SDL_GetError());
+                free(dev);
             }
         } else {
             DBG("swr_alloc_set_opts2 FAILED\n");
         }
-        DBG("has_audio=%d stream=%p\n", p->has_audio, (void *)p->astream);
+        DBG("has_audio=%d ma_init=%d\n", p->has_audio, p->ma_init);
         if (!p->has_audio) {
             swr_free(&p->swr);
             avcodec_free_context(&p->actx);
@@ -1410,24 +1765,25 @@ int ff_open(Player *p, const char *path)
     p->seek_mode = p->pend_mode = 0;
     p->clock_sys = 0;
     p->pend_target = 0;
-    p->samples_written = 0;
+    p->frames_written = 0;
+    p->frames_played = 0;
     p->last_vpts = 0;
     p->sys_base = 0;
-    p->sys_t0_ticks = SDL_GetPerformanceCounter();
+    p->sys_t0_ticks = sys_perf_counter();
     p->paused = 0;
     p->quit = 0;
 
     /* threads: demux, video, audio */
-    p->th[0] = SDL_CreateThread(demux_thread, "demux", p);
+    p->th[0] = sys_thread_create(demux_thread, p);
     if (p->vs >= 0)
-        p->th[1] = SDL_CreateThread(video_thread, "video", p);
+        p->th[1] = sys_thread_create(video_thread, p);
     if (p->has_audio)
-        p->th[2] = SDL_CreateThread(audio_thread, "audio", p);
+        p->th[2] = sys_thread_create(audio_thread, p);
 
     p->playing = 1;
     ff_set_volume(p);
-    if (p->astream)
-        SDL_ResumeAudioStreamDevice(p->astream);
+    if (p->ma_init && p->ma_dev)
+        ma_device_start((ma_device *)p->ma_dev);
     p->media_gen++;
     return 0;
 }
@@ -1440,20 +1796,29 @@ void ff_close(Player *p)
     p->quit = 1;
     for (i = 0; i < 3; i++) {
         if (p->th[i]) {
-            SDL_WaitThread(p->th[i], NULL);
+            sys_thread_join(p->th[i]);
             p->th[i] = NULL;
         }
     }
-    if (p->astream) {
-        SDL_DestroyAudioStream(p->astream);     /* also closes the device */
-        p->astream = NULL;
+    if (p->ma_init && p->ma_dev) {
+        ma_device_uninit((ma_device *)p->ma_dev);
+        free(p->ma_dev);
+        p->ma_dev = NULL;
+        p->ma_init = 0;
+    }
+    free(p->ring);
+    p->ring = NULL;
+    p->ring_cap = p->ring_r = p->ring_w = p->ring_used = 0;
+    if (p->audio_lock) {
+        sys_mutex_destroy(p->audio_lock);
+        p->audio_lock = NULL;
     }
     av_freep(&p->aubuf);
     p->aubuf_cap = 0;
     p->has_audio = 0;
     swr_free(&p->swr);
-    sws_freeContext(p->sws);
-    p->sws = NULL;
+    sws_freeContext(p->sws_yuv);
+    p->sws_yuv = NULL;
     for (i = 0; i < SLOT_MAX; i++) {
         av_frame_free(&p->slot[i].bgra);
         av_frame_free(&p->slot[i].yuv);
@@ -1461,8 +1826,7 @@ void ff_close(Player *p)
     }
     av_frame_free(&p->cover);
     yh_clear(p);
-    sws_freeContext(p->sws_view);
-    p->sws_view = NULL;
+    
     av_freep(&p->kf);
     p->kf_n = 0;
     p->view_slot = -1;
@@ -1473,8 +1837,12 @@ void ff_close(Player *p)
     UNLOCK(p);
     avcodec_free_context(&p->vctx);
     avcodec_free_context(&p->actx);
+    avcodec_free_context(&p->sctx);
     avformat_close_input(&p->fmt);
-    p->vs = p->as = -1;
+    p->vs = p->as = p->ss = -1;
+    p->sub_n = 0;
+    p->sub_cur = -1;
+    p->sub_q_n = 0;
     p->vst = p->ast = NULL;
     p->playing = 0;
     p->shown_slot = -1;
@@ -1483,6 +1851,8 @@ void ff_close(Player *p)
     p->vw = p->vh = 0;
     p->dur = 0;
     p->eof = 0;
+    p->speed = 1.0;
+    p->speed_target = 1.0;
     p->video_done = p->audio_done = 0;
     p->seek_req = 0;
     p->seek_pending = 0;
@@ -1497,4 +1867,77 @@ void ff_shutdown(Player *p)
         p->pl = NULL;
     }
     p->pl_n = p->pl_cap = 0;
+}
+
+void ff_cycle_sub(Player *p)
+{
+    AVCodecContext *old_ctx = NULL;
+    if (!p->playing || !p->fmt || p->sub_n <= 0)
+        return;
+    LOCK(p);
+    old_ctx = p->sctx;
+    p->sctx = NULL;
+    p->ss = -1;
+    p->sub_q_n = 0;
+    p->sub_cur++;
+    if (p->sub_cur >= p->sub_n)
+        p->sub_cur = -1;
+    if (p->sub_cur >= 0) {
+        int si = p->sub_tracks[p->sub_cur].stream_idx;
+        AVStream *st = p->fmt->streams[si];
+        const AVCodec *c = avcodec_find_decoder(st->codecpar->codec_id);
+        if (c) {
+            AVCodecContext *sc = avcodec_alloc_context3(c);
+            if (sc) {
+                avcodec_parameters_to_context(sc, st->codecpar);
+                if (avcodec_open2(sc, c, NULL) == 0) {
+                    p->sctx = sc;
+                    p->ss = si;
+                } else {
+                    avcodec_free_context(&sc);
+                }
+            }
+        }
+    }
+    UNLOCK(p);
+    if (old_ctx)
+        avcodec_free_context(&old_ctx);
+}
+
+void ff_get_sub(Player *p, char *out, int cap)
+{
+    int i, keep = 0, pos = 0;
+    if (!out || cap <= 0)
+        return;
+    out[0] = 0;
+    if (!p->playing || p->sub_cur < 0)
+        return;
+    double now = ff_pos(p);
+    LOCK(p);
+    for (i = 0; i < p->sub_q_n; i++) {
+        SubEnt *e = &p->sub_q[i];
+        if (e->end < now - 10.0)
+            continue;
+        if (keep != i)
+            p->sub_q[keep] = *e;
+        keep++;
+        if (now >= e->start - 0.05 && now <= e->end + 0.05 && pos < cap - 2) {
+            int seen = 0;
+            for (int k = 0; k < keep - 1; k++) {
+                if (now >= p->sub_q[k].start - 0.05 && now <= p->sub_q[k].end + 0.05 &&
+                    strcmp(p->sub_q[k].text, e->text) == 0) {
+                    seen = 1;
+                    break;
+                }
+            }
+            if (seen) continue;
+            if (pos > 0)
+                out[pos++] = '\n';
+            int n = snprintf(out + pos, (size_t)(cap - pos), "%s", e->text);
+            if (n > 0)
+                pos += (pos + n < cap) ? n : cap - 1 - pos;
+        }
+    }
+    p->sub_q_n = keep;
+    UNLOCK(p);
 }
