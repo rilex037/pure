@@ -650,14 +650,14 @@ static void on_timer(Player *p)
         ui_invalidate(p, 0, 2);
     }
 
-    if (p->rmb_down && glfwGetMouseButton(p->win, GLFW_MOUSE_BUTTON_RIGHT) != GLFW_PRESS) {
-        p->rmb_down = 0;
-        p->rmb_sped_up = 0;
+    if (p->lmb_down && glfwGetMouseButton(p->win, GLFW_MOUSE_BUTTON_LEFT) != GLFW_PRESS) {
+        p->lmb_down = 0;
+        p->lmb_sped_up = 0;
         p->speed_target = 1.0;
     }
-    if (p->rmb_down && !p->rmb_sped_up && p->playing && !p->paused &&
-        now - p->rmb_down_t >= 180) {
-        p->rmb_sped_up = 1;
+    if (p->lmb_down && !p->lmb_sped_up && p->playing && !p->paused &&
+        now - p->lmb_down_t >= 180) {
+        p->lmb_sped_up = 1;
         p->speed_target = 2.0;
     }
     if (!p->playing || p->paused) {
@@ -679,7 +679,7 @@ static void on_timer(Player *p)
         ff_set_speed(p, cur);
         ui_toast(p, "%.1fx", cur);
         p->toast_until = now + 250;
-    } else if (p->rmb_sped_up && p->speed > 1.05) {
+    } else if (p->lmb_sped_up && p->speed > 1.05) {
         ui_toast(p, "%.1fx", p->speed);
         p->toast_until = now + 250;
     }
@@ -875,16 +875,6 @@ static void on_button_down(Player *p, int button, int x, int y, double wx_f, dou
             menu_close(p);              /* click outside: just close */
         return;
     }
-    if (button == GLFW_MOUSE_BUTTON_RIGHT) {
-        if (ui_hit(p, x, y) == HT_VIDEO) {
-            p->rmb_down = 1;
-            p->rmb_sped_up = 0;
-            p->rmb_down_t = sys_ticks_ms();
-            p->rmb_x = x;
-            p->rmb_y = y;
-        }
-        return;
-    }
     if (button != GLFW_MOUSE_BUTTON_LEFT)
         return;
 
@@ -934,8 +924,16 @@ static void on_button_down(Player *p, int button, int x, int y, double wx_f, dou
         toggle_mute(p);
         break;
     case HT_VIDEO:
-        if (clicks >= 2)
+        if (clicks >= 2) {
+            p->lmb_down = 0;
+            p->lmb_sped_up = 0;
+            p->speed_target = 1.0;
             toggle_fullscreen(p);
+        } else {
+            p->lmb_down = 1;
+            p->lmb_sped_up = 0;
+            p->lmb_down_t = sys_ticks_ms();
+        }
         break;
     default:
         if (hit != HT_NONE && hit != HT_TIME) {
@@ -956,16 +954,15 @@ static void on_button_up(Player *p, int button, int x, int y)
         return;
     }
     if (button == GLFW_MOUSE_BUTTON_RIGHT) {
-        int was_sped = p->rmb_sped_up;
-        p->rmb_down = 0;
-        p->rmb_sped_up = 0;
-        p->speed_target = 1.0;
-        if (!was_sped && ui_hit(p, x, y) == HT_VIDEO)
+        if (ui_hit(p, x, y) == HT_VIDEO)
             show_menu(p, x, y, 1);
         return;
     }
     if (button != GLFW_MOUSE_BUTTON_LEFT)
         return;
+    p->lmb_down = 0;
+    p->lmb_sped_up = 0;
+    p->speed_target = 1.0;
     hit = ui_hit(p, x, y);
     if (p->dragging) {
         int was = p->dragging;

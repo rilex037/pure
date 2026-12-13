@@ -243,10 +243,10 @@ typedef struct Player {
     double   speed, speed_target;
     int      wsola_init, wsola_out_r, wsola_out_n;
     double   wsola_frac;
-    int16_t  wsola_prev[256 * 2];
+    int16_t  wsola_prev[512 * 2];
     int16_t  wsola_out[2048 * 2];
-    int      rmb_down, rmb_sped_up, rmb_x, rmb_y;
-    uint64_t rmb_down_t, speed_t;
+    int      lmb_down, lmb_sped_up;
+    uint64_t lmb_down_t, speed_t;
 
     /* app icons, BGRA ico_sz x ico_sz: [0] video, [1] music */
     int      ico_sz;

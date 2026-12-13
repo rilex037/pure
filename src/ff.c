@@ -331,7 +331,7 @@ static void ring_peek_s16(const Player *p, int frame_off, int16_t *dst, int nfra
 
 static void wsola_step(Player *p, double spd)
 {
-    enum { OL = 256, H_OUT = 512, W = OL + H_OUT, SEARCH = 64 };
+    enum { OL = 512, H_OUT = 1024, W = OL + H_OUT, SEARCH = 768 };
     int16_t grain[W * 2];
     int need_bytes = (W + SEARCH) * 4;
     if (!p->ring || p->ring_used < need_bytes)
@@ -346,8 +346,26 @@ static void wsola_step(Player *p, double spd)
 
     int best_off = 0;
     if (p->wsola_init) {
+        int coarse = 0;
         int64_t best_err = INT64_MAX;
-        for (int off = 0; off <= SEARCH; off += 2) {
+        for (int off = 0; off <= SEARCH; off += 4) {
+            int64_t err = 0;
+            for (int k = 0; k < OL; k += 8) {
+                int idx = (p->ring_r + (off + k) * 4) % p->ring_cap;
+                const int16_t *sp = (const int16_t *)(p->ring + idx);
+                int32_t dl = (int32_t)p->wsola_prev[k * 2] - sp[0];
+                int32_t dr = (int32_t)p->wsola_prev[k * 2 + 1] - sp[1];
+                err += (dl < 0 ? -dl : dl) + (dr < 0 ? -dr : dr);
+            }
+            if (err < best_err) {
+                best_err = err;
+                coarse = off;
+            }
+        }
+        int lo = coarse - 4; if (lo < 0) lo = 0;
+        int hi = coarse + 4; if (hi > SEARCH) hi = SEARCH;
+        best_err = INT64_MAX;
+        for (int off = lo; off <= hi; off++) {
             int64_t err = 0;
             for (int k = 0; k < OL; k += 4) {
                 int idx = (p->ring_r + (off + k) * 4) % p->ring_cap;
@@ -366,7 +384,8 @@ static void wsola_step(Player *p, double spd)
     ring_peek_s16(p, best_off, grain, W);
     if (p->wsola_init) {
         for (int k = 0; k < OL; k++) {
-            float a = (float)k / (float)OL;
+            float t = (float)k / (float)OL;
+            float a = t * t * (3.0f - 2.0f * t);
             float b = 1.0f - a;
             grain[k * 2]     = (int16_t)(p->wsola_prev[k * 2]     * b + grain[k * 2]     * a);
             grain[k * 2 + 1] = (int16_t)(p->wsola_prev[k * 2 + 1] * b + grain[k * 2 + 1] * a);
@@ -796,6 +815,12 @@ static void decode_sub_pkt(Player *p, AVPacket *pkt)
             }
         }
         if (!dup) {
+            for (int j = 0; j < p->sub_q_n; j++) {
+                if (start > p->sub_q[j].start + 0.15 &&
+                    p->sub_q[j].end > start &&
+                    p->sub_q[j].end - start < 0.25)
+                    p->sub_q[j].end = start;
+            }
             if (p->sub_q_n == SUB_Q) {
                 memmove(&p->sub_q[0], &p->sub_q[1], (size_t)(SUB_Q - 1) * sizeof(SubEnt));
                 p->sub_q_n--;
@@ -1921,10 +1946,10 @@ void ff_get_sub(Player *p, char *out, int cap)
         if (keep != i)
             p->sub_q[keep] = *e;
         keep++;
-        if (now >= e->start - 0.05 && now <= e->end + 0.05 && pos < cap - 2) {
+        if (now >= e->start && now < e->end && pos < cap - 2) {
             int seen = 0;
             for (int k = 0; k < keep - 1; k++) {
-                if (now >= p->sub_q[k].start - 0.05 && now <= p->sub_q[k].end + 0.05 &&
+                if (now >= p->sub_q[k].start && now < p->sub_q[k].end &&
                     strcmp(p->sub_q[k].text, e->text) == 0) {
                     seen = 1;
                     break;
