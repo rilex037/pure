@@ -9,3 +9,5 @@ sdl3-src/
 build/
 *.o
 app_res.o
+*.zip
+*.7z
