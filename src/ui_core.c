@@ -79,7 +79,7 @@ void ui_toast(Player *p, const char *fmt, ...)
     vsnprintf(p->toast, sizeof p->toast, fmt, ap);
     va_end(ap);
     p->toast_until = sys_ticks_ms() + 2200;
-    ui_invalidate(p, 0, 2);
+    ui_invalidate(p, 0, 3);
 }
 
 static void toggle_pause(Player *p)
@@ -87,11 +87,15 @@ static void toggle_pause(Player *p)
     if (p->paused && ff_at_end(p))
         ff_seek(p, 0);              /* play after the end = start over */
     ff_set_paused(p, !p->paused);
+    if (p->paused && p->playing && p->pl_n > 0)
+        db_save(p, p->pl[p->pl_cur], ff_pos(p), p->dur);
     ui_invalidate(p, 0, 2);
 }
 
 static void do_stop(Player *p)
 {
+    if (p->playing && p->pl_n > 0)
+        db_save(p, p->pl[p->pl_cur], ff_pos(p), p->dur);
     ff_seek(p, 0);
     ff_set_paused(p, 1);
     ui_invalidate(p, 1, 1);
@@ -110,6 +114,7 @@ static void toggle_sub(Player *p)
         return;
     }
     ff_cycle_sub(p);
+    p->sub_pref = p->sub_cur;
     if (p->sub_cur >= 0)
         ff_seek(p, ff_pos(p));
     if (p->sub_cur < 0) {
@@ -339,8 +344,21 @@ static void fit_window(Player *p)
 
 static void play_open(Player *p, const char *path)
 {
-    if (ff_open(p, path) < 0)
+    if (p->playing && p->pl_n > 0)
+        db_save(p, p->pl[p->pl_cur], ff_pos(p), p->dur);
+    if (ff_open(p, path) < 0) {
         ui_toast(p, "Could not open this file");
+    } else {
+        if (p->sub_pref >= 0 && p->sub_n > 0)
+            ff_select_sub(p, p->sub_pref < p->sub_n ? p->sub_pref : 0);
+        double pos = db_lookup_pos(path);
+        if (pos > 3.0 && (p->dur <= 0.0 || pos < p->dur - 5.0)) {
+            char tb[32];
+            ff_seek(p, pos);
+            ui_fmt_time(tb, sizeof tb, pos);
+            ui_toast(p, "Resumed at %s", tb);
+        }
+    }
     set_title(p);
     set_app_icon(p);
     ui_invalidate(p, 1, 1);
@@ -628,20 +646,23 @@ static void on_timer(Player *p)
     }
 
     if (p->playing) {
-        double cur = (p->dragging == 1) ? p->drag_pos : ff_pos(p);
-        char a[32], b[32], tt[64];
-        ui_fmt_time(a, 32, cur);
-        if (p->dur > 0) {
-            ui_fmt_time(b, 32, p->dur);
-            snprintf(tt, sizeof tt, "%s/%s", a, b);
-        } else {
-            snprintf(tt, sizeof tt, "%s", a);
-        }
-        int q = (int)(cur * 15.0);              /* keeps the seekbar smooth */
-        if (strcmp(tt, p->time_txt) != 0 || q != p->ui_last_q) {
-            sys_strlcpy(p->time_txt, tt, sizeof p->time_txt);
-            p->ui_last_q = q;
-            ui_invalidate(p, 0, 2);
+        int bar_shown = p->fullscreen ? p->bars_visible : !p->ctl_hidden;
+        if (bar_shown) {
+            double cur = (p->dragging == 1) ? p->drag_pos : ff_pos(p);
+            char a[32], b[32], tt[64];
+            ui_fmt_time(a, 32, cur);
+            if (p->dur > 0) {
+                ui_fmt_time(b, 32, p->dur);
+                snprintf(tt, sizeof tt, "%s/%s", a, b);
+            } else {
+                snprintf(tt, sizeof tt, "%s", a);
+            }
+            int q = (p->dur > 0) ? (int)((cur / p->dur) * 2000.0) : 0;
+            if (strcmp(tt, p->time_txt) != 0 || q != p->ui_last_q) {
+                sys_strlcpy(p->time_txt, tt, sizeof p->time_txt);
+                p->ui_last_q = q;
+                ui_invalidate(p, 0, 2);
+            }
         }
     }
 
@@ -687,7 +708,7 @@ static void on_timer(Player *p)
 
     if (p->toast[0] && now > p->toast_until) {
         p->toast[0] = 0;
-        ui_invalidate(p, 0, 2);
+        ui_invalidate(p, 0, 3);
     }
 
     if (p->fullscreen && p->bars_visible && !p->menu_open && !p->dragging &&
@@ -712,12 +733,16 @@ static void on_timer(Player *p)
             sys_strlcpy(p->ui_last_sub, sub, sizeof p->ui_last_sub);
             Rc cap, vid, bar;
             ui_layout(p, &cap, &vid, &bar);
+            int band = S_(280);
+            if (vid.bottom - vid.top > band) vid.top = vid.bottom - band;
             ui_invalidate_rect(p, &vid);
         }
     } else if (p->ui_last_sub[0]) {
         p->ui_last_sub[0] = 0;
         Rc cap, vid, bar;
         ui_layout(p, &cap, &vid, &bar);
+        int band = S_(280);
+        if (vid.bottom - vid.top > band) vid.top = vid.bottom - band;
         ui_invalidate_rect(p, &vid);
     }
 
@@ -1264,6 +1289,8 @@ int main(int argc, char **argv)
 
     ff_init(p);
     p->volume = 1.0;
+    p->sub_pref = -1;
+    db_load_settings(p);
     p->bars_visible = 1;
     p->hover = HT_NONE;
     p->hover_down = HT_NONE;
@@ -1341,6 +1368,8 @@ int main(int argc, char **argv)
         }
     }
 
+    db_save(p, (p->playing && p->pl_n > 0) ? p->pl[p->pl_cur] : NULL,
+            p->playing ? ff_pos(p) : 0.0, p->dur);
     ff_shutdown(p);
     ui_free_fonts(p);
     ui_gfx_free();

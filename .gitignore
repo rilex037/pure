@@ -10,3 +10,4 @@ src/miniaudio.h
 *.o
 *.zip
 *.7z
+data/

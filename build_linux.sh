@@ -70,7 +70,7 @@ fi
 echo "[build] Compiling $OUT_BIN with $CC..."
 $CC -O2 -Wall -Wextra -std=c11 -D_GNU_SOURCE \
     -Isrc $FF_CFLAGS $GL_CFLAGS \
-    src/ff.c src/gl_render.c src/ui_core.c src/ui_draw.c src/plat.c \
+    src/ff.c src/gl_render.c src/ui_core.c src/ui_draw.c src/plat.c src/db.c \
     -o "$OUT_BIN" \
     $FF_LIBS $GL_LIBS -lGL -lpthread -ldl -lm
 

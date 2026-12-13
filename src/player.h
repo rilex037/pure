@@ -233,6 +233,7 @@ typedef struct Player {
     SubTrack sub_tracks[SUB_MAX];
     int      sub_n;
     int      sub_cur;           /* -1 = off, 0..sub_n-1 = active track */
+    int      sub_pref;          /* persistent CC preference (-1 = off) */
     int      ss;                /* active subtitle stream index, -1 = none */
     AVCodecContext *sctx;
     SubEnt   sub_q[SUB_Q];
@@ -277,6 +278,7 @@ int    ff_save_frame_png(Player *p, char *out_name, int out_cap);
 int    ff_copy_frame(Player *p);
 int    ff_png_from_bgra(const uint8_t *bgra, int w, int h, int stride,
                         int keep_alpha, uint8_t **out, size_t *outsz);
+void   ff_select_sub(Player *p, int idx);
 void   ff_cycle_sub(Player *p);
 void   ff_get_sub(Player *p, char *out, int cap);
 
@@ -323,6 +325,11 @@ void   plat_window_icon(Player *p, int music);
 int    plat_clip_image(Player *p, const uint8_t *bgra, int w, int h, int stride);
 int    plat_open_dialog(Player *p, char (*out)[PATHLEN], int max_files);
 int    plat_url_dialog(Player *p, char *out, int cap);
+
+/* ---------------- db.c ---------------- */
+void   db_load_settings(Player *p);
+double db_lookup_pos(const char *path);
+void   db_save(const Player *p, const char *cur_path, double cur_pos, double cur_dur);
 
 #ifdef __cplusplus
 }

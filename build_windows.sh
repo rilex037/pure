@@ -79,7 +79,7 @@ $WINDRES assets/app.rc -O coff -o "$DEPS_DIR/app_res.o"
 echo "[build] Compiling $OUT_DIR/$OUT_EXE with $CC..."
 $CC -O2 -Wall -Wextra -std=c11 -mwindows -DUNICODE -D_UNICODE \
     -Isrc -I"$GLFW_DIR/include" -I"$FFMPEG_DIR/include" \
-    src/ff.c src/gl_render.c src/ui_core.c src/ui_draw.c src/plat.c \
+    src/ff.c src/gl_render.c src/ui_core.c src/ui_draw.c src/plat.c src/db.c \
     "$DEPS_DIR/app_res.o" \
     -o "$OUT_DIR/$OUT_EXE" \
     -L"$GLFW_DIR/lib-mingw-w64" -lglfw3 \

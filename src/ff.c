@@ -1894,19 +1894,19 @@ void ff_shutdown(Player *p)
     p->pl_n = p->pl_cap = 0;
 }
 
-void ff_cycle_sub(Player *p)
+void ff_select_sub(Player *p, int idx)
 {
     AVCodecContext *old_ctx = NULL;
     if (!p->playing || !p->fmt || p->sub_n <= 0)
         return;
+    if (idx < -1) idx = -1;
+    if (idx >= p->sub_n) idx = p->sub_n - 1;
     LOCK(p);
     old_ctx = p->sctx;
     p->sctx = NULL;
     p->ss = -1;
     p->sub_q_n = 0;
-    p->sub_cur++;
-    if (p->sub_cur >= p->sub_n)
-        p->sub_cur = -1;
+    p->sub_cur = idx;
     if (p->sub_cur >= 0) {
         int si = p->sub_tracks[p->sub_cur].stream_idx;
         AVStream *st = p->fmt->streams[si];
@@ -1927,6 +1927,16 @@ void ff_cycle_sub(Player *p)
     UNLOCK(p);
     if (old_ctx)
         avcodec_free_context(&old_ctx);
+}
+
+void ff_cycle_sub(Player *p)
+{
+    if (!p->playing || !p->fmt || p->sub_n <= 0)
+        return;
+    int next = p->sub_cur + 1;
+    if (next >= p->sub_n)
+        next = -1;
+    ff_select_sub(p, next);
 }
 
 void ff_get_sub(Player *p, char *out, int cap)

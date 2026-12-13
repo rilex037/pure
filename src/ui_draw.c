@@ -598,16 +598,19 @@ void ui_invalidate(Player *p, int video, int chrome)
         if (!p->playing)
             ui_invalidate_rect(p, &L.vid);
     }
-    if (chrome) {                   /* 1 = header + bar, 2 = bar only */
-        if (L.has_cap && chrome != 2)
+    if (chrome) {                   /* 1 = header + bar, 2 = bar only, 3 = toast */
+        if (L.has_cap && chrome == 1)
             ui_invalidate_rect(p, &L.cap);
         if (L.has_bar) {
-            ui_invalidate_rect(p, &L.ov);
+            if (chrome == 1)
+                ui_invalidate_rect(p, &L.ov);
+            else if (chrome == 2)
+                ui_invalidate_rect(p, &L.bar);
             ui_invalidate_rect(p, &L.pop);
         }
-        if (!L.has_bar || (p->playing && p->sub_cur >= 0)) {
+        if (chrome == 3 || (chrome == 1 && p->playing && p->sub_cur >= 0)) {
             Rc sr = L.vid;
-            int band = S_(280);
+            int band = S_(chrome == 3 ? 120 : 280);
             if (sr.bottom - sr.top > band)
                 sr.top = sr.bottom - band;
             ui_invalidate_rect(p, &sr);
