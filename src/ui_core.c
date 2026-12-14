@@ -940,11 +940,15 @@ static void on_timer(Player *p)
         ui_invalidate(p, 0, 3);
     }
 
-    if (p->fullscreen && p->bars_visible && !p->menu_open && !p->dragging &&
-        (p->hover == HT_NONE || p->hover == HT_VIDEO) &&
-        now - p->last_input > 2500) {
-        p->bars_visible = 0;
-        ui_invalidate(p, 1, 1);
+    if (p->playing && p->bars_visible && !p->menu_open && !p->dragging &&
+        !p->open_busy && !p->buffering && !p->lmb_down) {
+        uint64_t idle = now - p->last_input;
+        int out_idle = !p->mouse_tracked && idle > 1200;
+        int in_idle = p->mouse_tracked && (p->hover == HT_NONE || p->hover == HT_VIDEO) && idle > 2500;
+        if (out_idle || in_idle) {
+            p->bars_visible = 0;
+            ui_invalidate(p, 1, 1);
+        }
     }
 
     {   /* no cursor over a fullscreen picture */
@@ -1098,12 +1102,22 @@ static void on_motion(Player *p, int x, int y, double wx_f, double wy_f)
         }
         return;
     }
+    if (p->lmb_down && !p->lmb_sped_up && !p->dragging &&
+        (abs(x - p->lmb_x0) > S_(5) || abs(y - p->lmb_y0) > S_(5))) {
+        p->lmb_down = 0;
+        p->lmb_dragged = 1;
+        if (!p->fullscreen && !glfwGetWindowAttrib(p->win, GLFW_MAXIMIZED)) {
+            p->dragging = 3;
+            return;
+        }
+    }
     if (!p->dragging && x == p->last_mx && y == p->last_my)
         return;                         /* not a real move (e.g. relayout) */
+    p->mouse_tracked = 1;
     p->last_mx = x;
     p->last_my = y;
     p->last_input = sys_ticks_ms();
-    if (p->fullscreen && !p->bars_visible) {
+    if (!p->bars_visible) {
         p->bars_visible = 1;
         ui_invalidate(p, 1, 1);
     }
@@ -1184,12 +1198,23 @@ static void on_button_down(Player *p, int button, int x, int y, double wx_f, dou
         if (clicks >= 2) {
             p->lmb_down = 0;
             p->lmb_sped_up = 0;
+            p->lmb_dragged = 0;
             p->speed_target = 1.0;
+            if (p->lmb_click_toggled) {
+                toggle_pause(p);
+                p->lmb_click_toggled = 0;
+            }
             toggle_fullscreen(p);
         } else {
             p->lmb_down = 1;
             p->lmb_sped_up = 0;
+            p->lmb_dragged = 0;
+            p->lmb_click_toggled = 0;
             p->lmb_down_t = sys_ticks_ms();
+            p->lmb_x0 = x;
+            p->lmb_y0 = y;
+            g_drag_ox = (int)floor(wx_f);
+            g_drag_oy = (int)floor(wy_f);
         }
         break;
     default:
@@ -1217,8 +1242,12 @@ static void on_button_up(Player *p, int button, int x, int y)
     }
     if (button != GLFW_MOUSE_BUTTON_LEFT)
         return;
+    int was_lmb = p->lmb_down;
+    int was_sped = p->lmb_sped_up;
+    int was_drag = p->lmb_dragged || (p->dragging == 3);
     p->lmb_down = 0;
     p->lmb_sped_up = 0;
+    p->lmb_dragged = 0;
     p->speed_target = 1.0;
     hit = ui_hit(p, x, y);
     if (p->dragging) {
@@ -1232,6 +1261,11 @@ static void on_button_up(Player *p, int button, int x, int y)
             db_save_settings(p);
         }
         ui_invalidate(p, 0, 1);
+    } else if (was_lmb && !was_sped && !was_drag && hit == HT_VIDEO) {
+        if (p->playing) {
+            toggle_pause(p);
+            p->lmb_click_toggled = 1;
+        }
     } else if (hit != HT_NONE && hit != HT_TIME && p->hover_down == hit) {
         switch (hit) {
         case HT_BAR_PREV: go_next(p, -1); break;
@@ -1264,10 +1298,10 @@ static void on_wheel(Player *p, float dy)
         return;
     set_volume(p, p->volume + (dy > 0 ? 0.05 : -0.05));
     p->last_input = sys_ticks_ms();
-    if (p->fullscreen && !p->bars_visible) {
+    if (!p->bars_visible) {
         p->bars_visible = 1;                /* reveal the bar with the popup */
-        bar_shown = 1;
-        ui_invalidate(p, 0, 1);
+        bar_shown = !p->ctl_hidden;
+        ui_invalidate(p, 1, 1);
     }
     if (bar_shown) {                        /* volume popup, 0.5 s after the last tick */
         p->vol_show_until = sys_ticks_ms() + 500;
@@ -1299,7 +1333,7 @@ static void on_key(Player *p, int key, int action, int mods)
             menu_activate(p, p->menu_sel);
         return;
     }
-    if (p->fullscreen && !p->bars_visible) {
+    if (!p->bars_visible) {
         p->bars_visible = 1;
         ui_invalidate(p, 1, 1);
     }
@@ -1363,12 +1397,27 @@ static void cb_refresh(GLFWwindow *w) {
 }
 static void cb_focus(GLFWwindow *w, int focused) {
     (void)w;
-    if (!focused)
+    g_player.last_input = sys_ticks_ms();
+    if (focused) {
+        if (!g_player.bars_visible) {
+            g_player.bars_visible = 1;
+            ui_invalidate(&g_player, 1, 1);
+        }
+    } else {
         end_drag(&g_player);
+        g_player.mouse_tracked = 0;
+    }
 }
 static void cb_cursor_enter(GLFWwindow *w, int entered) {
     (void)w;
-    if (!entered) {
+    g_player.mouse_tracked = entered ? 1 : 0;
+    g_player.last_input = sys_ticks_ms();
+    if (entered) {
+        if (!g_player.bars_visible) {
+            g_player.bars_visible = 1;
+            ui_invalidate(&g_player, 1, 1);
+        }
+    } else {
         g_player.last_mx = g_player.last_my = -1;
         if (g_player.hover) {
             g_player.hover = HT_NONE;

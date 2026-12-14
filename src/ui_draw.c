@@ -470,10 +470,10 @@ static void bar_calc(const Player *p, BL *L)
     int fs = p->fullscreen;
     int cap_h = fs ? 0 : ui_cap_h(p);
     int bar_h = S_(L_BAR_H);
-    int show = fs ? p->bars_visible : !p->ctl_hidden;
+    int show = p->bars_visible && !p->ctl_hidden;
 
     memset(L, 0, sizeof(*L));
-    L->has_cap = !fs;
+    L->has_cap = !fs && p->bars_visible;
     L->has_bar = show;
     rc_set(&L->cap, 0, 0, W, cap_h);
     rc_set(&L->vid, 0, cap_h, W, H);
@@ -488,7 +488,7 @@ static void bar_calc(const Player *p, BL *L)
         rc_set(&L->ov, 0, H, W, H);
     }
 
-    if (!fs) {                                  /* header buttons, right to left */
+    if (L->has_cap) {                           /* header buttons, right to left */
         int bw = S_(46), x = W;
         rc_set(&L->c_close, x - bw, 0, x, cap_h);   x -= bw;
         rc_set(&L->c_max, x - bw, 0, x, cap_h);     x -= bw;
