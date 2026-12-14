@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PurePlayer v2.0.0 - Single-script Linux build
+# PurePlayer v2.1.0 - Single-script Linux build
 # Configure compiler / dependency paths below if using custom toolchains.
 set -euo pipefail
 
@@ -67,11 +67,33 @@ else
 fi
 
 # 4. Compile single identical C codebase
+CORE_SRCS=(
+    src/ff.c
+    src/gl_render.c
+    src/ui_core.c
+    src/ui_draw.c
+    src/plat.c
+    src/db.c
+)
+PLUGIN_SRCS=(
+    src/plugin_loader.c
+)
+PLUGINS=(
+    torrent
+)
+
 echo "[build] Compiling $OUT_BIN with $CC..."
 $CC -O2 -Wall -Wextra -std=c11 -D_GNU_SOURCE \
     -Isrc $FF_CFLAGS $GL_CFLAGS \
-    src/ff.c src/gl_render.c src/ui_core.c src/ui_draw.c src/plat.c src/db.c \
+    "${CORE_SRCS[@]}" "${PLUGIN_SRCS[@]}" \
     -o "$OUT_BIN" \
     $FF_LIBS $GL_LIBS -lGL -lpthread -ldl -lm
 
 echo "[done] Built $OUT_BIN"
+
+for plug in "${PLUGINS[@]}"; do
+    if [ -f "plugins/$plug/build_plugin_linux.sh" ]; then
+        echo "[plugin] Building $plug..."
+        bash "plugins/$plug/build_plugin_linux.sh" || echo "[warn] Plugin '$plug' build skipped/failed"
+    fi
+done

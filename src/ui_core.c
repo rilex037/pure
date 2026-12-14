@@ -1,5 +1,6 @@
 /* ui_core.c - GLFW window, input handling, hotkeys, menu, timer, playlist */
 #include "player.h"
+#include "pure_plugin.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -109,6 +110,11 @@ static void save_state_now(Player *p)
 
 static void toggle_pause(Player *p)
 {
+    if (!p->playing) {
+        if (p->open_busy)
+            ui_toast(p, "Still buffering stream...");
+        return;
+    }
     if (p->paused && ff_at_end(p))
         ff_seek(p, 0);              /* play after the end = start over */
     ff_set_paused(p, !p->paused);
@@ -218,6 +224,8 @@ static void step_frame(Player *p, int back)
 static void scrub_to_knob(Player *p)
 {
     uint64_t now = sys_ticks_ms();
+    if (p->stream_handle || strstr(p->cur_open_path, "://") != NULL)
+        return;                         /* streams seek once on release, not mid-drag */
     if (p->seek_req || p->seek_pending)
         return;
     if (now - p->last_scrub < 8 || fabs(p->drag_pos - p->scrub_sent) < 0.004)
@@ -369,29 +377,152 @@ static void fit_window(Player *p)
 
 /* ---------------- file opening ---------------- */
 
-static void play_open(Player *p, const char *path)
+static void close_active_stream(Player *p)
 {
-    save_state_now(p);
-    p->last_db_save = sys_ticks_ms();
-    p->resume_pos = 0.0;
-    if (ff_open(p, path) < 0) {
-        ui_toast(p, "Could not open this file");
-    } else {
-        if (p->sub_pref >= 0 && p->sub_n > 0)
-            ff_select_sub(p, p->sub_pref < p->sub_n ? p->sub_pref : 0);
-        if (p->dur >= 600.0) {
-            double pos = db_lookup_pos(path);
-            if (pos > 5.0 && pos < p->dur - 5.0) {
-                double target = pos - 5.0;
-                if (target < 0.0) target = 0.0;
-                char tb[32];
-                p->resume_pos = target;
-                ff_seek(p, target);
-                ui_fmt_time(tb, sizeof tb, target);
-                ui_toast(p, "Resumed at %s", tb);
-            }
+    if (p->stream_handle && p->stream_api) {
+        ((const PureStreamPlugin *)p->stream_api)->close((PureStreamHandle *)p->stream_handle);
+        p->stream_handle = NULL;
+        p->stream_api = NULL;
+    }
+}
+
+static void set_open_progress(Player *p, const char *st, int pct)
+{
+    if (!p->open_lock) return;
+    sys_mutex_lock(p->open_lock);
+    if (st) sys_strlcpy(p->open_status, st, sizeof p->open_status);
+    if (pct >= 0) p->open_pct = pct;
+    sys_mutex_unlock(p->open_lock);
+}
+
+static void finish_open_media(Player *p, const char *orig_path, const char *stream_title)
+{
+    if (p->stream_handle || plugin_can_open_uri(orig_path)) {
+        sys_strlcpy(p->cur_open_path, orig_path, sizeof p->cur_open_path);
+        if (!p->media_title[0] && stream_title && stream_title[0])
+            sys_strlcpy(p->media_title, stream_title, sizeof p->media_title);
+    }
+    if (p->sub_pref >= 0 && p->sub_n > 0)
+        ff_select_sub(p, p->sub_pref < p->sub_n ? p->sub_pref : 0);
+    if (p->dur >= 600.0) {
+        double pos = db_lookup_pos(orig_path);
+        if (pos > 5.0 && pos < p->dur - 5.0) {
+            double target = pos - 5.0;
+            if (target < 0.0) target = 0.0;
+            char tb[32];
+            p->resume_pos = target;
+            ff_seek(p, target);
+            ui_fmt_time(tb, sizeof tb, target);
+            ui_toast(p, "Resumed at %s", tb);
         }
     }
+}
+
+static int async_open_thread(void *arg)
+{
+    Player *p = (Player *)arg;
+    char open_target[PATHLEN];
+    char stream_title[512];
+    stream_title[0] = 0;
+    sys_strlcpy(open_target, p->open_path, sizeof open_target);
+
+    char cache_dir[PATHLEN], err[256], status[256];
+    cache_dir[0] = 0;
+    const PureStreamPlugin *api = plugin_find_for_uri(p->open_path, cache_dir, sizeof cache_dir);
+    if (api) {
+        set_open_progress(p, "Connecting...", 0);
+        err[0] = 0;
+        PureStreamHandle *sh = api->open(p->open_path, cache_dir, err, sizeof err);
+        if (!sh) {
+            sys_strlcpy(p->open_err, err[0] ? err : "Could not open stream", sizeof p->open_err);
+            p->open_rc = -1;
+            p->open_done = 1;
+            return 0;
+        }
+        p->stream_api = api;
+        p->stream_handle = sh;
+        while (!p->open_cancel && !p->quit) {
+            int pct = 0;
+            status[0] = 0;
+            int st = api->poll_ready(sh, open_target, sizeof open_target,
+                                     stream_title, sizeof stream_title,
+                                     status, sizeof status, &pct);
+            if (st == 1)
+                break;
+            if (st < 0) {
+                sys_strlcpy(p->open_err, "Could not open stream", sizeof p->open_err);
+                p->open_rc = -1;
+                p->open_done = 1;
+                return 0;
+            }
+            set_open_progress(p, status[0] ? status : "Buffering...", pct);
+            sys_sleep_ms(60);
+        }
+        if (p->open_cancel || p->quit) {
+            p->open_rc = -1;
+            p->open_done = 1;
+            return 0;
+        }
+        set_open_progress(p, "Opening stream...", -1);
+    } else {
+        set_open_progress(p, "Connecting to stream...", 0);
+    }
+
+    int rc = ff_open(p, open_target);
+    if (rc < 0)
+        sys_strlcpy(p->open_err, "Could not open this stream", sizeof p->open_err);
+    else
+        sys_strlcpy(p->open_stream_title, stream_title, sizeof p->open_stream_title);
+    p->open_rc = rc;
+    p->open_done = 1;
+    return 0;
+}
+
+static void cancel_open_thread(Player *p)
+{
+    if (p->open_th) {
+        p->open_cancel = 1;
+        sys_thread_join(p->open_th);
+        p->open_th = NULL;
+    }
+    p->open_busy = 0;
+    p->open_done = 0;
+    p->open_cancel = 0;
+}
+
+static void play_open(Player *p, const char *path)
+{
+    cancel_open_thread(p);
+    save_state_now(p);
+    ff_close(p);
+    close_active_stream(p);
+    p->quit = 0;
+    p->buffering = 0;
+    p->seek_wait_t0 = 0;
+
+    p->last_db_save = sys_ticks_ms();
+    p->resume_pos = 0.0;
+
+    if (plugin_can_open_uri(path) || strstr(path, "://") != NULL) {
+        sys_strlcpy(p->open_path, path, sizeof p->open_path);
+        p->open_err[0] = 0;
+        p->open_stream_title[0] = 0;
+        p->open_rc = 0;
+        p->open_done = 0;
+        p->open_cancel = 0;
+        p->open_busy = 1;
+        set_open_progress(p, "Connecting...", 0);
+        p->open_th = sys_thread_create(async_open_thread, p);
+        set_title(p);
+        set_app_icon(p);
+        ui_invalidate(p, 1, 1);
+        return;
+    }
+
+    if (ff_open(p, path) < 0)
+        ui_toast(p, "Could not open this file");
+    else
+        finish_open_media(p, path, NULL);
     set_title(p);
     set_app_icon(p);
     ui_invalidate(p, 1, 1);
@@ -644,8 +775,73 @@ static void menu_move(Player *p, int dir)
 
 static void on_timer(Player *p)
 {
+    if (p->open_busy) {
+        if (p->open_done) {
+            if (p->open_th) {
+                sys_thread_join(p->open_th);
+                p->open_th = NULL;
+            }
+            p->open_busy = 0;
+            p->open_done = 0;
+            if (p->open_rc < 0) {
+                close_active_stream(p);
+                ui_toast(p, "%s", p->open_err[0] ? p->open_err : "Could not open stream");
+            } else {
+                finish_open_media(p, p->open_path, p->open_stream_title);
+                fit_window(p);
+            }
+            set_title(p);
+            set_app_icon(p);
+            ui_invalidate(p, 1, 1);
+        } else {
+            ui_invalidate(p, 1, 0);
+            return;
+        }
+    }
+
     int rep = ff_tick(p);
     uint64_t now = sys_ticks_ms();
+
+    if (p->playing && (p->stream_handle || strstr(p->cur_open_path, "://") != NULL)) {
+        static uint64_t last_buf_poll = 0;
+        int want_buf = 0;
+        int plugin_waiting = 0;
+        if ((p->seek_req || p->seek_pending) && p->seek_wait_t0 && (now - p->seek_wait_t0 >= 200))
+            want_buf = 1;
+        if (p->stream_api && p->stream_handle && (now - last_buf_poll >= 60 || want_buf || p->buffering)) {
+            char u[PATHLEN], t[512], st[256];
+            int pct = 0;
+            st[0] = 0;
+            last_buf_poll = now;
+            int prc = ((const PureStreamPlugin *)p->stream_api)->poll_ready(
+                (PureStreamHandle *)p->stream_handle,
+                u, sizeof u, t, sizeof t, st, sizeof st, &pct);
+            if (prc == 0 && (p->seek_req || p->seek_pending || p->fifo_n == 0)) {
+                plugin_waiting = 1;
+                want_buf = 1;
+            }
+            if (want_buf)
+                set_open_progress(p, st[0] ? st : "Buffering...", pct);
+        } else if (want_buf && !p->stream_api) {
+            set_open_progress(p, "Buffering stream...", 0);
+        }
+        if (want_buf || (plugin_waiting)) {
+            if (!p->buffering) {
+                p->buffering = 1;
+                ui_invalidate(p, 1, 1);
+            } else {
+                ui_invalidate(p, 1, 0);
+            }
+        } else if (p->buffering) {
+            p->buffering = 0;
+            p->seek_wait_t0 = 0;
+            ui_invalidate(p, 1, 1);
+        }
+    } else if (p->buffering) {
+        p->buffering = 0;
+        p->seek_wait_t0 = 0;
+        ui_invalidate(p, 1, 1);
+    }
 
     if (p->dragging == 1)
         scrub_to_knob(p);
@@ -1308,6 +1504,7 @@ int main(int argc, char **argv)
         return write_icons(argv[2]);
 
     p->ipc_lock = sys_mutex_create();
+    p->open_lock = sys_mutex_create();
     nfiles = cmdline_files(argc, argv, &files);
     if (plat_single_instance(files, nfiles)) {      /* handed over: we are done */
         free(files);
@@ -1406,8 +1603,13 @@ int main(int argc, char **argv)
         }
     }
 
+    glfwHideWindow(win);
+    cancel_open_thread(p);
     save_state_now(p);
     ff_shutdown(p);
+    close_active_stream(p);
+    plugin_unload_all();
+    sys_mutex_destroy(p->open_lock);
     ui_free_fonts(p);
     ui_gfx_free();
     glr_free();

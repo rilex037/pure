@@ -5,6 +5,7 @@
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
 #include "player.h"
+#include "pure_plugin.h"
 #include <time.h>
 #include <sys/stat.h>
 #include <stdio.h>
@@ -417,7 +418,7 @@ static void ma_data_cb(ma_device *dev, void *out, const void *in, ma_uint32 fram
     double spd = (p->speed > 0.1) ? p->speed : 1.0;
 
     sys_mutex_lock(p->audio_lock);
-    if (!p->paused && p->ring) {
+    if (!p->paused && !p->buffering && p->ring) {
         if (spd > 1.005 || p->wsola_out_n > 0) {
             int cap = (int)(sizeof(p->wsola_out) / 4);
             while (spd > 1.005 && p->wsola_out_n < (int)frames) {
@@ -839,11 +840,20 @@ static int demux_thread(void *arg)
     AVPacket *pkt = av_packet_alloc();
     while (!p->quit) {
         if (p->seek_req) {
+            p->seek_abort = 0;
+            if (p->fmt && p->fmt->pb) {
+                p->fmt->pb->error = 0;
+                p->fmt->pb->eof_reached = 0;
+            }
             do_seek(p);
             continue;
         }
         int r = av_read_frame(p->fmt, pkt);
         if (r < 0) {
+            if (p->seek_abort || p->seek_req) {
+                p->seek_abort = 0;
+                continue;
+            }
             if (r == AVERROR(EAGAIN)) {
                 sys_sleep_ms(5);
                 continue;
@@ -1078,6 +1088,15 @@ static int seek_common(Player *p, double sec, int mode)
         sec = (p->dur > 0.1) ? p->dur - 0.05 : 0;
     p->seek_target = sec;
     p->seek_mode = mode;
+    p->seek_wait_t0 = sys_ticks_ms();
+    if (p->buffering || p->seek_pending) {
+        p->seek_abort = 1;
+        if (p->stream_api && p->stream_handle) {
+            const PureStreamPlugin *api = (const PureStreamPlugin *)p->stream_api;
+            if (api->abort_wait)
+                api->abort_wait((PureStreamHandle *)p->stream_handle);
+        }
+    }
     p->seek_req = 1;
     return 0;
 }
@@ -1573,21 +1592,30 @@ done:
     avcodec_free_context(&cc);
 }
 
+static int ff_interrupt_cb(void *opaque)
+{
+    const Player *p = (const Player *)opaque;
+    return p && (p->open_cancel || p->quit || p->seek_abort);
+}
+
 int ff_open(Player *p, const char *path)
 {
     ff_close(p);
+    p->quit = 0;
 
     AVFormatContext *f = avformat_alloc_context();
     if (!f)
         return -1;
     f->flags |= AVFMT_FLAG_GENPTS;
+    f->interrupt_callback.callback = ff_interrupt_cb;
+    f->interrupt_callback.opaque = p;
     AVDictionary *opts = NULL;
     if (strstr(path, "://")) {
         av_dict_set(&opts, "reconnect", "1", 0);
         av_dict_set(&opts, "reconnect_streamed", "1", 0);
         av_dict_set(&opts, "reconnect_delay_max", "5", 0);
-        av_dict_set(&opts, "rw_timeout", "10000000", 0);
-        av_dict_set(&opts, "user_agent", "PurePlayer/2.0.0", 0);
+        av_dict_set(&opts, "rw_timeout", "60000000", 0);
+        av_dict_set(&opts, "user_agent", "PurePlayer/2.1.0", 0);
     }
     int open_rc = avformat_open_input(&f, path, NULL, &opts);
     av_dict_free(&opts);
@@ -1796,6 +1824,9 @@ int ff_open(Player *p, const char *path)
     p->audio_done = 0;
     p->seek_req = 0;
     p->seek_pending = 0;
+    p->buffering = 0;
+    p->seek_abort = 0;
+    p->seek_wait_t0 = 0;
     p->audio_base = 0;
     p->audio_started = 0;
     p->audio_reset_pending = 0;
@@ -1899,7 +1930,11 @@ void ff_close(Player *p)
     p->video_done = p->audio_done = 0;
     p->seek_req = 0;
     p->seek_pending = 0;
+    p->buffering = 0;
+    p->seek_abort = 0;
+    p->seek_wait_t0 = 0;
     p->paused = 0;
+    p->quit = 0;
 }
 
 void ff_shutdown(Player *p)

@@ -1,8 +1,8 @@
-# PurePlayer v2.0.0
+# PurePlayer v2.1.0
 
 Lightweight, cross-platform media player written in plain C with **zero SDL dependency**.
 
-## Architecture (v2.0.0)
+## Architecture (v2.1.0)
 - **Identical C codebase (`src/`)** across Linux and Windows; only the build scripts differ.
 - **Decoding & Sync (`src/ff.c`)**: FFmpeg (`libavformat`, `libavcodec`, `libswscale`, `libswresample`, `libavutil`) with smooth real-time seekbar scrubbing (`yh` frame history + `ff_scrub`).
 - **Audio (`src/miniaudio.h`)**: Native WASAPI (Windows) and PipeWire/PulseAudio/ALSA (Linux) via `miniaudio` pull callback + lock-protected ring buffer.

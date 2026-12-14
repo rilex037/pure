@@ -441,7 +441,7 @@ int plat_url_dialog(Player *p, char *out, int cap)
         RegisterClassW(&wc);
         reg = 1;
     }
-    int w = 480, h = 132, x = 100, y = 100;
+    int w = 480, h = 114, x = 100, y = 100;
     RECT rc;
     if (owner && GetWindowRect(owner, &rc)) {
         x = rc.left + ((rc.right - rc.left) - w) / 2;
@@ -453,18 +453,15 @@ int plat_url_dialog(Player *p, char *out, int cap)
     if (!dlg)
         return 0;
     HFONT fnt = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-    HWND lbl = CreateWindowW(L"STATIC", L"Enter media or stream URL (http://, https://, rtsp://):",
-                             WS_CHILD | WS_VISIBLE, 14, 12, w - 36, 18, dlg, NULL, hi, NULL);
     st.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                              14, 34, w - 36, 24, dlg, (HMENU)100, hi, NULL);
+                              14, 14, w - 36, 24, dlg, (HMENU)100, hi, NULL);
     HWND bok = CreateWindowW(L"BUTTON", L"Open",
                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                             w - 190, 68, 80, 26, dlg, (HMENU)IDOK, hi, NULL);
+                             w - 190, 48, 80, 26, dlg, (HMENU)IDOK, hi, NULL);
     HWND bcan = CreateWindowW(L"BUTTON", L"Cancel",
                               WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                              w - 102, 68, 80, 26, dlg, (HMENU)IDCANCEL, hi, NULL);
-    SendMessageW(lbl, WM_SETFONT, (WPARAM)fnt, TRUE);
+                              w - 102, 48, 80, 26, dlg, (HMENU)IDCANCEL, hi, NULL);
     SendMessageW(st.edit, WM_SETFONT, (WPARAM)fnt, TRUE);
     SendMessageW(bok, WM_SETFONT, (WPARAM)fnt, TRUE);
     SendMessageW(bcan, WM_SETFONT, (WPARAM)fnt, TRUE);
@@ -473,12 +470,16 @@ int plat_url_dialog(Player *p, char *out, int cap)
         HANDLE hcb = GetClipboardData(CF_UNICODETEXT);
         if (hcb) {
             const wchar_t *cb = (const wchar_t *)GlobalLock(hcb);
-            if (cb && (wcsstr(cb, L"http://") == cb || wcsstr(cb, L"https://") == cb ||
-                       wcsstr(cb, L"rtsp://") == cb || wcsstr(cb, L"rtmp://") == cb)) {
-                SetWindowTextW(st.edit, cb);
-                SendMessageW(st.edit, EM_SETSEL, 0, -1);
+            if (cb) {
+                char u8[PATHLEN];
+                u8[0] = 0;
+                WideCharToMultiByte(CP_UTF8, 0, cb, -1, u8, sizeof u8, NULL, NULL);
+                if (strstr(u8, "://") != NULL || plugin_can_open_uri(u8)) {
+                    SetWindowTextW(st.edit, cb);
+                    SendMessageW(st.edit, EM_SETSEL, 0, -1);
+                }
+                GlobalUnlock(hcb);
             }
-            if (cb) GlobalUnlock(hcb);
         }
         CloseClipboard();
     }
@@ -786,8 +787,8 @@ int plat_open_dialog(Player *p, char (*out)[PATHLEN], int max_files)
 int plat_url_dialog(Player *p, char *out, int cap)
 {
     static const char *cmds[] = {
-        "zenity --entry --title='Open Stream URL' --text='Enter media or stream URL:' 2>/dev/null",
-        "kdialog --inputbox 'Enter media or stream URL:' '' --title 'Open Stream URL' 2>/dev/null"
+        "zenity --entry --title='Open Stream URL' --text='' 2>/dev/null",
+        "kdialog --inputbox '' '' --title 'Open Stream URL' 2>/dev/null"
     };
     int c;
     (void)p;

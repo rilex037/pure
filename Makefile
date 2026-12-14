@@ -1,4 +1,4 @@
-# PurePlayer v2.0.0 Makefile
+# PurePlayer v2.1.0 Makefile
 # Wraps the single-script builds for convenience.
 
 .PHONY: all linux windows clean run

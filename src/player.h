@@ -1,4 +1,4 @@
-/* player.h - PurePlayer v2.0.0: native FFmpeg + GLFW + OpenGL + miniaudio (Windows, Linux)
+/* player.h - PurePlayer v2.1.0: native FFmpeg + GLFW + OpenGL + miniaudio (Windows, Linux)
  * Plain C. Zero SDL dependency.
  *
  * Engine (ff.c):        demux/video/audio threads, packet queues, frame slots,
@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 #define APP_TITLE    "Pure Player"
-#define APP_VERSION  "2.0.0"
+#define APP_VERSION  "2.1.0"
 #define PATHLEN      2048           /* bytes, UTF-8 */
 
 /* layout constants, 96-dpi pixels (scaled at runtime) */
@@ -238,6 +238,24 @@ typedef struct Player {
     char     media_title[512];
     uint64_t last_db_save;
     double   resume_pos;
+    void    *stream_handle;
+    const void *stream_api;
+
+    /* non-blocking stream / plugin open */
+    SysMutex  *open_lock;
+    SysThread *open_th;
+    volatile int open_busy;
+    volatile int open_done;
+    volatile int open_cancel;
+    volatile int buffering;
+    volatile int seek_abort;
+    uint64_t     seek_wait_t0;
+    int      open_rc;
+    int      open_pct;
+    char     open_status[256];
+    char     open_err[256];
+    char     open_path[PATHLEN];
+    char     open_stream_title[512];
     int      ss;                /* active subtitle stream index, -1 = none */
     AVCodecContext *sctx;
     SubEnt   sub_q[SUB_Q];
@@ -335,6 +353,12 @@ void   db_load_settings(Player *p);
 double db_lookup_pos(const char *path);
 void   db_save_settings(const Player *p);
 void   db_save(const Player *p, const char *cur_path, double cur_pos, double cur_dur);
+
+/* ---------------- plugin_loader.c ---------------- */
+struct PureStreamPlugin;
+const struct PureStreamPlugin *plugin_find_for_uri(const char *uri, char *cache_dir_out, int cache_cap);
+int    plugin_can_open_uri(const char *uri);
+void   plugin_unload_all(void);
 
 #ifdef __cplusplus
 }

@@ -1228,10 +1228,54 @@ void ui_paint(Player *p)
         FH = g_bh;
         CLIP = pr;
 
-        if (!p->playing) {
+        if (!p->playing || p->buffering) {
             Rc vr = L.vid;
-            text_in("Drop a file here, or press O to open", vr,
-                    TF_CENTER | TF_VCENTER, p->fnt_hint, COL_DIM);
+            if (p->open_busy || p->buffering) {
+                char st[256];
+                int pct = 0;
+                if (p->open_lock) {
+                    sys_mutex_lock(p->open_lock);
+                    sys_strlcpy(st, p->open_status, sizeof st);
+                    pct = p->open_pct;
+                    sys_mutex_unlock(p->open_lock);
+                } else {
+                    sys_strlcpy(st, "Connecting...", sizeof st);
+                }
+                int cx = (vr.left + vr.right) / 2;
+                int cy = (vr.top + vr.bottom) / 2;
+                Rc tr, pr_rc;
+                rc_set(&tr, vr.left + S_(24), cy - S_(36), vr.right - S_(24), cy - S_(4));
+                text_in(st[0] ? st : "Connecting...", tr,
+                        TF_CENTER | TF_VCENTER | TF_ELLIPSIS, p->fnt_hint, COL_TEXT);
+
+                int bw = S_(260), bh = S_(4);
+                if (bw > (vr.right - vr.left) - S_(48))
+                    bw = (vr.right - vr.left) - S_(48);
+                if (bw > S_(40)) {
+                    float bx = (float)(cx - bw / 2), by = (float)(cy + S_(8));
+                    grrect(bx, by, (float)bw, (float)bh, (float)bh / 2.0f, ARGB(60, 255, 255, 255));
+                    if (pct > 0 || strstr(st, " / ") != NULL) {
+                        int dpct = pct > 100 ? 100 : pct;
+                        float fw = (dpct > 0) ? ((float)bw * ((float)dpct / 100.0f)) : (float)bh;
+                        if (fw < (float)bh) fw = (float)bh;
+                        grrect(bx, by, fw, (float)bh, (float)bh / 2.0f, A_ACCENT);
+                    } else {
+                        float phase = (float)((sys_ticks_ms() % 1200) / 1200.0);
+                        float seg = (float)bw * 0.28f;
+                        float sx = bx + ((float)bw - seg) * phase;
+                        grrect(sx, by, seg, (float)bh, (float)bh / 2.0f, A_ACCENT);
+                    }
+                }
+                if (pct > 0) {
+                    char pb[16];
+                    snprintf(pb, sizeof pb, "%d%%", pct);
+                    rc_set(&pr_rc, vr.left + S_(24), cy + S_(18), vr.right - S_(24), cy + S_(40));
+                    text_in(pb, pr_rc, TF_CENTER | TF_VCENTER, p->fnt_bar, COL_DIM);
+                }
+            } else {
+                text_in("Drop a file here, or press O to open", vr,
+                        TF_CENTER | TF_VCENTER, p->fnt_hint, COL_DIM);
+            }
         }
         if (L.has_bar)
             paint_gradient(&pr, &L.ov);
@@ -1241,7 +1285,7 @@ void ui_paint(Player *p)
             draw_bar(p, &L);
             draw_popup(p, &L);
         }
-        if (p->playing && p->sub_cur >= 0) {
+        if (p->playing && !p->buffering && p->sub_cur >= 0) {
             char sub[1024];
             ff_get_sub(p, sub, sizeof sub);
             if (sub[0]) {
@@ -1335,7 +1379,7 @@ void ui_paint(Player *p)
     g_frame_dirty = 0;
 
     rc_set(&vid_rc, 0, 0, 0, 0);
-    if (p->playing) {
+    if (p->playing && !p->buffering) {
         if (p->shown_slot >= 0 && p->slot[p->shown_slot].yuv) {
             AVFrame *yf = p->slot[p->shown_slot].yuv;
             double dar = (p->vdar > 0) ? p->vdar : (double)yf->width / yf->height;
