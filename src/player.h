@@ -237,6 +237,7 @@ typedef struct Player {
     char     cur_open_path[PATHLEN];
     char     media_title[512];
     uint64_t last_db_save;
+    double   resume_pos;
     int      ss;                /* active subtitle stream index, -1 = none */
     AVCodecContext *sctx;
     SubEnt   sub_q[SUB_Q];

@@ -97,7 +97,7 @@ static void save_state_now(Player *p)
 {
     if (p->playing && p->cur_open_path[0]) {
         double pos = ff_pos(p);
-        if (pos > 5.0)
+        if (pos > 5.0 && (p->resume_pos <= 0.0 || fabs(pos - p->resume_pos) >= 6.0))
             db_save(p, p->cur_open_path, pos, p->dur);
         else
             db_save_settings(p);
@@ -373,6 +373,7 @@ static void play_open(Player *p, const char *path)
 {
     save_state_now(p);
     p->last_db_save = sys_ticks_ms();
+    p->resume_pos = 0.0;
     if (ff_open(p, path) < 0) {
         ui_toast(p, "Could not open this file");
     } else {
@@ -380,10 +381,13 @@ static void play_open(Player *p, const char *path)
             ff_select_sub(p, p->sub_pref < p->sub_n ? p->sub_pref : 0);
         if (p->dur >= 600.0) {
             double pos = db_lookup_pos(path);
-            if (pos > 3.0 && pos < p->dur - 5.0) {
+            if (pos > 5.0 && pos < p->dur - 5.0) {
+                double target = pos - 5.0;
+                if (target < 0.0) target = 0.0;
                 char tb[32];
-                ff_seek(p, pos);
-                ui_fmt_time(tb, sizeof tb, pos);
+                p->resume_pos = target;
+                ff_seek(p, target);
+                ui_fmt_time(tb, sizeof tb, target);
                 ui_toast(p, "Resumed at %s", tb);
             }
         }
