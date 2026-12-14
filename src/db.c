@@ -279,12 +279,14 @@ void db_save(const Player *p, const char *cur_path, double cur_pos, double cur_d
                 break;
             }
         }
-        if (found >= 0) {
+        double save_pos = cur_pos + 5.0;
+        int finished = (cur_dur >= 600.0) && (save_pos >= cur_dur - 5.0);
+        int keep_pos = (cur_dur >= 600.0) && (cur_pos > 5.0) && !finished;
+        if (found >= 0 && (keep_pos || finished)) {
             memmove(&st.hist[found], &st.hist[found + 1],
                     (size_t)(st.n - found - 1) * sizeof(DbHist));
             st.n--;
         }
-        int keep_pos = (cur_pos > 3.0) && (cur_dur <= 0.0 || cur_pos < cur_dur - 5.0);
         if (keep_pos) {
             if (st.n >= DB_MAX_HIST)
                 st.n = DB_MAX_HIST - 1;
@@ -300,7 +302,7 @@ void db_save(const Player *p, const char *cur_path, double cur_pos, double cur_d
             if (st.n < st.cap) {
                 memmove(&st.hist[1], &st.hist[0], (size_t)st.n * sizeof(DbHist));
                 st.hist[0].ts = (int64_t)time(NULL);
-                st.hist[0].pos = cur_pos;
+                st.hist[0].pos = save_pos;
                 st.hist[0].dur = cur_dur;
                 sys_strlcpy(st.hist[0].path, cur_path, sizeof(st.hist[0].path));
                 st.n++;
@@ -358,4 +360,9 @@ void db_save(const Player *p, const char *cur_path, double cur_pos, double cur_d
     }
 
     db_state_free(&st);
+}
+
+void db_save_settings(const Player *p)
+{
+    db_save(p, NULL, 0.0, 0.0);
 }

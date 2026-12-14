@@ -1696,6 +1696,22 @@ int ff_open(Player *p, const char *path)
 
     /* duration */
     p->dur = (f->duration > 0) ? (double)f->duration / (double)AV_TIME_BASE : 0;
+    sys_strlcpy(p->cur_open_path, path, sizeof p->cur_open_path);
+    p->media_title[0] = 0;
+    {
+        AVDictionaryEntry *te = av_dict_get(f->metadata, "title", NULL, 0);
+        if (!te && p->vst) te = av_dict_get(p->vst->metadata, "title", NULL, 0);
+        if (!te && p->ast) te = av_dict_get(p->ast->metadata, "title", NULL, 0);
+        if (te && te->value) {
+            const char *s = te->value;
+            while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+            sys_strlcpy(p->media_title, s, sizeof p->media_title);
+            size_t l = strlen(p->media_title);
+            while (l > 0 && (p->media_title[l - 1] == ' ' || p->media_title[l - 1] == '\t' ||
+                             p->media_title[l - 1] == '\r' || p->media_title[l - 1] == '\n'))
+                p->media_title[--l] = 0;
+        }
+    }
     if (p->dur <= 0 && p->vst && p->vst->duration > 0)
         p->dur = p->vst->duration * av_q2d(p->vst->time_base);
 
@@ -1875,6 +1891,8 @@ void ff_close(Player *p)
     p->stepped = 0;
     p->vw = p->vh = 0;
     p->dur = 0;
+    p->cur_open_path[0] = 0;
+    p->media_title[0] = 0;
     p->eof = 0;
     p->speed = 1.0;
     p->speed_target = 1.0;

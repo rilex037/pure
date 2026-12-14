@@ -48,11 +48,22 @@ static void pl_insert(Player *p, int at, const char *f)
 
 static void set_title(Player *p)
 {
-    if (p->playing && p->pl_n > 0) {
-        const char *path = p->pl[p->pl_cur];
-        const char *a = strrchr(path, '/'), *b = strrchr(path, '\\');
+    if (p->playing && p->media_title[0]) {
+        sys_strlcpy(p->title, p->media_title, sizeof p->title);
+    } else if (p->playing && (p->cur_open_path[0] || p->pl_n > 0)) {
+        const char *path = p->cur_open_path[0] ? p->cur_open_path : p->pl[p->pl_cur];
+        char clean[PATHLEN];
+        sys_strlcpy(clean, path, sizeof clean);
+        if (strstr(clean, "://")) {
+            char *q = strpbrk(clean, "?#");
+            if (q) *q = 0;
+            size_t cl = strlen(clean);
+            while (cl > 0 && clean[cl - 1] == '/') clean[--cl] = 0;
+        }
+        const char *a = strrchr(clean, '/'), *b = strrchr(clean, '\\');
         const char *f = a > b ? a : b;
-        sys_strlcpy(p->title, f ? f + 1 : path, sizeof p->title);
+        const char *name = (f && f[1]) ? (f + 1) : path;
+        sys_strlcpy(p->title, name, sizeof p->title);
     } else {
         sys_strlcpy(p->title, APP_TITLE, sizeof p->title);
     }
@@ -82,20 +93,31 @@ void ui_toast(Player *p, const char *fmt, ...)
     ui_invalidate(p, 0, 3);
 }
 
+static void save_state_now(Player *p)
+{
+    if (p->playing && p->cur_open_path[0]) {
+        double pos = ff_pos(p);
+        if (pos > 5.0)
+            db_save(p, p->cur_open_path, pos, p->dur);
+        else
+            db_save_settings(p);
+    } else {
+        db_save_settings(p);
+    }
+    p->last_db_save = sys_ticks_ms();
+}
+
 static void toggle_pause(Player *p)
 {
     if (p->paused && ff_at_end(p))
         ff_seek(p, 0);              /* play after the end = start over */
     ff_set_paused(p, !p->paused);
-    if (p->paused && p->playing && p->pl_n > 0)
-        db_save(p, p->pl[p->pl_cur], ff_pos(p), p->dur);
     ui_invalidate(p, 0, 2);
 }
 
 static void do_stop(Player *p)
 {
-    if (p->playing && p->pl_n > 0)
-        db_save(p, p->pl[p->pl_cur], ff_pos(p), p->dur);
+    save_state_now(p);
     ff_seek(p, 0);
     ff_set_paused(p, 1);
     ui_invalidate(p, 1, 1);
@@ -104,6 +126,7 @@ static void do_stop(Player *p)
 static void toggle_loop(Player *p)
 {
     p->loop_file = !p->loop_file;
+    db_save_settings(p);
     ui_invalidate(p, 0, 2);
 }
 
@@ -115,6 +138,7 @@ static void toggle_sub(Player *p)
     }
     ff_cycle_sub(p);
     p->sub_pref = p->sub_cur;
+    db_save_settings(p);
     if (p->sub_cur >= 0)
         ff_seek(p, ff_pos(p));
     if (p->sub_cur < 0) {
@@ -149,6 +173,8 @@ static void set_volume(Player *p, double v)
     if (v > 0 && p->muted)
         p->muted = 0;
     ff_set_volume(p);
+    if (p->dragging != 2)
+        db_save_settings(p);
     ui_invalidate(p, 0, 2);
 }
 
@@ -156,6 +182,7 @@ static void toggle_mute(Player *p)
 {
     p->muted = !p->muted;
     ff_set_volume(p);
+    db_save_settings(p);
     ui_invalidate(p, 0, 2);
 }
 
@@ -344,19 +371,21 @@ static void fit_window(Player *p)
 
 static void play_open(Player *p, const char *path)
 {
-    if (p->playing && p->pl_n > 0)
-        db_save(p, p->pl[p->pl_cur], ff_pos(p), p->dur);
+    save_state_now(p);
+    p->last_db_save = sys_ticks_ms();
     if (ff_open(p, path) < 0) {
         ui_toast(p, "Could not open this file");
     } else {
         if (p->sub_pref >= 0 && p->sub_n > 0)
             ff_select_sub(p, p->sub_pref < p->sub_n ? p->sub_pref : 0);
-        double pos = db_lookup_pos(path);
-        if (pos > 3.0 && (p->dur <= 0.0 || pos < p->dur - 5.0)) {
-            char tb[32];
-            ff_seek(p, pos);
-            ui_fmt_time(tb, sizeof tb, pos);
-            ui_toast(p, "Resumed at %s", tb);
+        if (p->dur >= 600.0) {
+            double pos = db_lookup_pos(path);
+            if (pos > 3.0 && pos < p->dur - 5.0) {
+                char tb[32];
+                ff_seek(p, pos);
+                ui_fmt_time(tb, sizeof tb, pos);
+                ui_toast(p, "Resumed at %s", tb);
+            }
         }
     }
     set_title(p);
@@ -493,7 +522,7 @@ static void do_menu(Player *p, int id)
     case M_OPEN_URL: open_url_dialog(p); break;
     case M_PREV:  go_next(p, -1); break;
     case M_NEXT:  go_next(p, 1); break;
-    case M_CTRL:  p->ctl_hidden = !p->ctl_hidden; ui_invalidate_all(p); break;
+    case M_CTRL:  p->ctl_hidden = !p->ctl_hidden; db_save_settings(p); ui_invalidate_all(p); break;
     case M_EXIT:  p->want_quit = 1; break;
     default: break;
     }
@@ -746,6 +775,9 @@ static void on_timer(Player *p)
         ui_invalidate_rect(p, &vid);
     }
 
+    if (p->playing && !p->paused && now - p->last_db_save >= 300000)
+        save_state_now(p);
+
     if (rep)
         ui_invalidate(p, 1, 0);
 }
@@ -996,6 +1028,8 @@ static void on_button_up(Player *p, int button, int x, int y)
             ff_seek(p, p->drag_pos);        /* exact final position */
             if (!p->scrub_was_paused)
                 ff_set_paused(p, 0);
+        } else if (was == 2) {
+            db_save_settings(p);
         }
         ui_invalidate(p, 0, 1);
     } else if (hit != HT_NONE && hit != HT_TIME && p->hover_down == hit) {
@@ -1368,8 +1402,7 @@ int main(int argc, char **argv)
         }
     }
 
-    db_save(p, (p->playing && p->pl_n > 0) ? p->pl[p->pl_cur] : NULL,
-            p->playing ? ff_pos(p) : 0.0, p->dur);
+    save_state_now(p);
     ff_shutdown(p);
     ui_free_fonts(p);
     ui_gfx_free();

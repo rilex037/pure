@@ -234,6 +234,9 @@ typedef struct Player {
     int      sub_n;
     int      sub_cur;           /* -1 = off, 0..sub_n-1 = active track */
     int      sub_pref;          /* persistent CC preference (-1 = off) */
+    char     cur_open_path[PATHLEN];
+    char     media_title[512];
+    uint64_t last_db_save;
     int      ss;                /* active subtitle stream index, -1 = none */
     AVCodecContext *sctx;
     SubEnt   sub_q[SUB_Q];
@@ -329,6 +332,7 @@ int    plat_url_dialog(Player *p, char *out, int cap);
 /* ---------------- db.c ---------------- */
 void   db_load_settings(Player *p);
 double db_lookup_pos(const char *path);
+void   db_save_settings(const Player *p);
 void   db_save(const Player *p, const char *cur_path, double cur_pos, double cur_dur);
 
 #ifdef __cplusplus
