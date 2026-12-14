@@ -1434,6 +1434,26 @@ static void cb_drop(GLFWwindow *w, int count, const char **paths) {
 
 /* command-line arguments as absolute paths; returns the count (list is
  * calloc'ed, caller frees) */
+static int is_uri_arg(const char *s)
+{
+    const char *c, *q;
+    if (!s || !*s)
+        return 0;
+    if (strstr(s, "://") != NULL || plugin_can_open_uri(s))
+        return 1;
+    c = strchr(s, ':');
+    if (c && (c - s) >= 2) {
+        for (q = s; q < c; q++) {
+            unsigned char ch = (unsigned char)*q;
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.'))
+                return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static int cmdline_files(int argc, char **argv, char (**out)[PATHLEN])
 {
     int i, n = 0;
@@ -1445,7 +1465,7 @@ static int cmdline_files(int argc, char **argv, char (**out)[PATHLEN])
         return 0;
     for (i = 1; i < argc; i++) {
         char *dst = list[n];
-        if (strstr(argv[i], "://")) {               /* a URL: leave it alone */
+        if (is_uri_arg(argv[i])) {                   /* a URL / URI: leave it alone */
             sys_strlcpy(dst, argv[i], PATHLEN);
         } else {
 #ifdef _WIN32
