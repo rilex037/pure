@@ -1032,7 +1032,12 @@ double ff_clock(Player *p)
     sys_mutex_lock(p->audio_lock);
     played = p->frames_played;
     sys_mutex_unlock(p->audio_lock);
-    double raw = p->audio_base + (double)played / (double)p->sample_rate;
+    ma_device *dev = (ma_device *)p->ma_dev;
+    double hw_lat = (dev && dev->playback.internalSampleRate > 0)
+        ? (double)(dev->playback.internalPeriodSizeInFrames * dev->playback.internalPeriods) /
+          (double)dev->playback.internalSampleRate : 0.0;
+    double raw = p->audio_base + (double)played / (double)p->sample_rate - hw_lat;
+    if (raw < p->audio_base) raw = p->audio_base;
 
     uint64_t now = sys_perf_counter();
     double clk = raw;
@@ -1778,6 +1783,7 @@ int ff_open(Player *p, const char *path)
                 cfg.sampleRate        = (ma_uint32)rate;
                 cfg.dataCallback      = ma_data_cb;
                 cfg.pUserData         = p;
+                cfg.performanceProfile = ma_performance_profile_low_latency;
                 if (ma_device_init(NULL, &cfg, dev) == MA_SUCCESS) {
                     p->ma_dev = dev;
                     p->ma_init = 1;

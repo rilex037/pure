@@ -16,7 +16,14 @@ GLFW_INC="${GLFW_INC:-}"
 GLFW_LIB="${GLFW_LIB:-}"
 
 MINIAUDIO_URL="https://raw.githubusercontent.com/mackron/miniaudio/0.11.21/miniaudio.h"
-GLFW_URL="https://github.com/glfw/glfw/releases/download/3.4/glfw-3.4.tar.gz"
+GLFW_URL="https://github.com/glfw/glfw/archive/refs/tags/3.4.tar.gz"
+
+# Ensure system pkgconfig dirs remain visible even if a third-party pkg-config (e.g. Linuxbrew) is first in PATH
+for _pcdir in /usr/local/lib/pkgconfig /usr/lib/x86_64-linux-gnu/pkgconfig /usr/lib/aarch64-linux-gnu/pkgconfig /usr/lib64/pkgconfig /usr/lib/pkgconfig /usr/share/pkgconfig; do
+    if [ -d "$_pcdir" ] && [[ ":${PKG_CONFIG_PATH:-}:" != *":$_pcdir:"* ]]; then
+        export PKG_CONFIG_PATH="${PKG_CONFIG_PATH:+${PKG_CONFIG_PATH}:}$_pcdir"
+    fi
+done
 
 mkdir -p "$DEPS_DIR" "$OUT_DIR"
 
@@ -49,12 +56,27 @@ else
     GLFW_PREFIX="$DEPS_DIR/glfw-3.4-install"
     if [ ! -f "$GLFW_PREFIX/lib/libglfw3.a" ] && [ ! -f "$GLFW_PREFIX/lib64/libglfw3.a" ]; then
         echo "[deps] Building GLFW 3.4 into $DEPS_DIR..."
-        curl -fsSL "$GLFW_URL" -o "$DEPS_DIR/glfw-3.4.tar.gz"
-        tar -xzf "$DEPS_DIR/glfw-3.4.tar.gz" -C "$DEPS_DIR"
-        cmake -S "$DEPS_DIR/glfw-3.4" -B "$DEPS_DIR/glfw-3.4-build" \
+        if [ ! -d "$DEPS_DIR/glfw-3.4" ]; then
+            rm -f "$DEPS_DIR/glfw-3.4.tar.gz"
+            curl -fsSL "$GLFW_URL" -o "$DEPS_DIR/glfw-3.4.tar.gz"
+            tar -xzf "$DEPS_DIR/glfw-3.4.tar.gz" -C "$DEPS_DIR"
+        fi
+        GLFW_CMAKE_EXTRA=()
+        if $PKG_CONFIG --exists "wayland-client>=0.2.7" "wayland-cursor>=0.2.7" "wayland-egl>=0.2.7" "xkbcommon>=0.5.0"; then
+            GLFW_CMAKE_EXTRA+=(-DGLFW_BUILD_WAYLAND=ON)
+        else
+            echo "[deps] Wayland dev packages not found; configuring GLFW 3.4 for X11 only."
+            GLFW_CMAKE_EXTRA+=(-DGLFW_BUILD_WAYLAND=OFF)
+        fi
+        rm -rf "$DEPS_DIR/glfw-3.4-build"
+        if ! cmake -S "$DEPS_DIR/glfw-3.4" -B "$DEPS_DIR/glfw-3.4-build" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$GLFW_PREFIX" \
-            -DGLFW_BUILD_EXAMPLES=OFF -DGLFW_BUILD_TESTS=OFF -DGLFW_BUILD_DOCS=OFF
+            -DGLFW_BUILD_EXAMPLES=OFF -DGLFW_BUILD_TESTS=OFF -DGLFW_BUILD_DOCS=OFF \
+            "${GLFW_CMAKE_EXTRA[@]}"; then
+            echo "ERROR: GLFW CMake failed. On Debian/Ubuntu install X11 dev libs: sudo apt install libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl1-mesa-dev" >&2
+            exit 1
+        fi
         cmake --build "$DEPS_DIR/glfw-3.4-build" -j"$(nproc)"
         cmake --install "$DEPS_DIR/glfw-3.4-build"
     fi

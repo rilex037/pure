@@ -2,6 +2,7 @@
 #include "player.h"
 #include "pure_plugin.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -141,7 +142,18 @@ const PureStreamPlugin *plugin_find_for_uri(const char *uri, char *cache_dir_out
 #ifdef _WIN32
                     snprintf(cache_dir_out, (size_t)cache_cap, "%s\\data\\cache\\%s", dir, pname);
 #else
-                    snprintf(cache_dir_out, (size_t)cache_cap, "%s/data/cache/%s", dir, pname);
+                    if (getenv("APPIMAGE") || access(dir, W_OK) != 0) {
+                        const char *xdg = getenv("XDG_CACHE_HOME");
+                        const char *home = getenv("HOME");
+                        if (xdg && *xdg)
+                            snprintf(cache_dir_out, (size_t)cache_cap, "%s/PurePlayer/%s", xdg, pname);
+                        else if (home && *home)
+                            snprintf(cache_dir_out, (size_t)cache_cap, "%s/.cache/PurePlayer/%s", home, pname);
+                        else
+                            snprintf(cache_dir_out, (size_t)cache_cap, "/tmp/PurePlayer-cache/%s", pname);
+                    } else {
+                        snprintf(cache_dir_out, (size_t)cache_cap, "%s/data/cache/%s", dir, pname);
+                    }
 #endif
                 } else {
                     cache_dir_out[0] = 0;

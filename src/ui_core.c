@@ -988,7 +988,6 @@ static void on_timer(Player *p)
 
 /* ---------------- borderless window drag & edge resize ---------------- */
 
-static int g_drag_ox, g_drag_oy;
 static int g_res_edge;
 static int g_res_wx, g_res_wy, g_res_ww, g_res_wh;
 static double g_res_sx, g_res_sy;
@@ -999,7 +998,7 @@ static int g_last_click_x, g_last_click_y, g_last_click_btn = -1;
 static int edge_hit(const Player *p, int x, int y)
 {
     int W, H, e, mask = 0;
-    if (p->fullscreen || glfwGetWindowAttrib(p->win, GLFW_MAXIMIZED))
+    return 0; return 0; if (p->fullscreen || glfwGetWindowAttrib(p->win, GLFW_MAXIMIZED))
         return 0;
     glfwGetFramebufferSize(p->win, &W, &H);
     e = S_(L_EDGE);
@@ -1058,13 +1057,6 @@ static void end_drag(Player *p)
 
 static void on_motion(Player *p, int x, int y, double wx_f, double wy_f)
 {
-    if (p->dragging == 3) {
-        int wx, wy;
-        glfwGetWindowPos(p->win, &wx, &wy);
-        glfwSetWindowPos(p->win, wx + (int)floor(wx_f) - g_drag_ox,
-                                 wy + (int)floor(wy_f) - g_drag_oy);
-        return;
-    }
     if (p->dragging == 4) {
         int wx, wy;
         glfwGetWindowPos(p->win, &wx, &wy);
@@ -1102,15 +1094,7 @@ static void on_motion(Player *p, int x, int y, double wx_f, double wy_f)
         }
         return;
     }
-    if (p->lmb_down && !p->lmb_sped_up && !p->dragging &&
-        (abs(x - p->lmb_x0) > S_(5) || abs(y - p->lmb_y0) > S_(5))) {
-        p->lmb_down = 0;
-        p->lmb_dragged = 1;
-        if (!p->fullscreen && !glfwGetWindowAttrib(p->win, GLFW_MAXIMIZED)) {
-            p->dragging = 3;
-            return;
-        }
-    }
+
     if (!p->dragging && x == p->last_mx && y == p->last_my)
         return;                         /* not a real move (e.g. relayout) */
     p->mouse_tracked = 1;
@@ -1165,13 +1149,8 @@ static void on_button_down(Player *p, int button, int x, int y, double wx_f, dou
 
     int hit = ui_hit(p, x, y);
     if (!p->fullscreen && y < ui_cap_h(p) && hit == HT_NONE) {
-        if (clicks >= 2) {
+        if (clicks >= 2)
             toggle_maximize(p);
-        } else if (!glfwGetWindowAttrib(p->win, GLFW_MAXIMIZED)) {
-            p->dragging = 3;
-            g_drag_ox = (int)floor(wx_f);
-            g_drag_oy = (int)floor(wy_f);
-        }
         return;
     }
 
@@ -1198,7 +1177,6 @@ static void on_button_down(Player *p, int button, int x, int y, double wx_f, dou
         if (clicks >= 2) {
             p->lmb_down = 0;
             p->lmb_sped_up = 0;
-            p->lmb_dragged = 0;
             p->speed_target = 1.0;
             if (p->lmb_click_toggled) {
                 toggle_pause(p);
@@ -1208,13 +1186,8 @@ static void on_button_down(Player *p, int button, int x, int y, double wx_f, dou
         } else {
             p->lmb_down = 1;
             p->lmb_sped_up = 0;
-            p->lmb_dragged = 0;
             p->lmb_click_toggled = 0;
             p->lmb_down_t = sys_ticks_ms();
-            p->lmb_x0 = x;
-            p->lmb_y0 = y;
-            g_drag_ox = (int)floor(wx_f);
-            g_drag_oy = (int)floor(wy_f);
         }
         break;
     default:
@@ -1244,10 +1217,8 @@ static void on_button_up(Player *p, int button, int x, int y)
         return;
     int was_lmb = p->lmb_down;
     int was_sped = p->lmb_sped_up;
-    int was_drag = p->lmb_dragged || (p->dragging == 3);
     p->lmb_down = 0;
     p->lmb_sped_up = 0;
-    p->lmb_dragged = 0;
     p->speed_target = 1.0;
     hit = ui_hit(p, x, y);
     if (p->dragging) {
@@ -1261,7 +1232,7 @@ static void on_button_up(Player *p, int button, int x, int y)
             db_save_settings(p);
         }
         ui_invalidate(p, 0, 1);
-    } else if (was_lmb && !was_sped && !was_drag && hit == HT_VIDEO) {
+    } else if (was_lmb && !was_sped && hit == HT_VIDEO) {
         if (p->playing) {
             toggle_pause(p);
             p->lmb_click_toggled = 1;
@@ -1606,7 +1577,7 @@ int main(int argc, char **argv)
     p->density = 1.0f;
     sys_strlcpy(p->title, APP_TITLE, sizeof p->title);
 
-    glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
+    glfwWindowHint(GLFW_DECORATED, GLFW_TRUE);
     glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);

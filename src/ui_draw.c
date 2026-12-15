@@ -453,7 +453,7 @@ static int g_tw_short, g_tw_long;       /* time label widths, measured once */
 int ui_cap_h(const Player *p)
 {
     (void)p;
-    return S_(L_CAP_H);
+    return 0;
 }
 
 static void win_size(const Player *p, int *w, int *h)
@@ -473,7 +473,7 @@ static void bar_calc(const Player *p, BL *L)
     int show = p->bars_visible && !p->ctl_hidden;
 
     memset(L, 0, sizeof(*L));
-    L->has_cap = !fs && p->bars_visible;
+    L->has_cap = (cap_h > 0) && !fs && p->bars_visible;
     L->has_bar = show;
     rc_set(&L->cap, 0, 0, W, cap_h);
     rc_set(&L->vid, 0, cap_h, W, H);

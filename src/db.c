@@ -64,8 +64,20 @@ static int get_db_paths(char *dir_out, int dir_cap, char *db_out, int db_cap)
     snprintf(dir_out, (size_t)dir_cap, "%s\\data", exe);
     snprintf(db_out, (size_t)db_cap, "%s\\data\\pure_state.db", exe);
 #else
-    snprintf(dir_out, (size_t)dir_cap, "%s/data", exe);
-    snprintf(db_out, (size_t)db_cap, "%s/data/pure_state.db", exe);
+    if (getenv("APPIMAGE") || access(exe, W_OK) != 0) {
+        const char *xdg = getenv("XDG_DATA_HOME");
+        const char *home = getenv("HOME");
+        if (xdg && *xdg)
+            snprintf(dir_out, (size_t)dir_cap, "%s/PurePlayer", xdg);
+        else if (home && *home)
+            snprintf(dir_out, (size_t)dir_cap, "%s/.local/share/PurePlayer", home);
+        else
+            snprintf(dir_out, (size_t)dir_cap, "/tmp/PurePlayer");
+        snprintf(db_out, (size_t)db_cap, "%s/pure_state.db", dir_out);
+    } else {
+        snprintf(dir_out, (size_t)dir_cap, "%s/data", exe);
+        snprintf(db_out, (size_t)db_cap, "%s/data/pure_state.db", exe);
+    }
 #endif
     return 1;
 }
@@ -77,7 +89,16 @@ static void ensure_dir(const char *dir_utf8)
     if (MultiByteToWideChar(CP_UTF8, 0, dir_utf8, -1, wdir, PATHLEN) > 0)
         CreateDirectoryW(wdir, NULL);
 #else
-    mkdir(dir_utf8, 0755);
+    char tmp[PATHLEN];
+    snprintf(tmp, sizeof(tmp), "%s", dir_utf8);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    mkdir(tmp, 0755);
 #endif
 }
 

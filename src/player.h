@@ -269,7 +269,6 @@ typedef struct Player {
     int16_t  wsola_prev[512 * 2];
     int16_t  wsola_out[2048 * 2];
     int      lmb_down, lmb_sped_up, lmb_dragged, lmb_click_toggled;
-    int      lmb_x0, lmb_y0;
     uint64_t lmb_down_t, speed_t;
 
     /* app icons, BGRA ico_sz x ico_sz: [0] video, [1] music */
